@@ -1,10 +1,11 @@
-# Exhaustive optimized solver
+# Constructive graph solver
 
-`solve()` generates legal connected `RailPlacement` values and replays each
-one through the deterministic simulator. A placement is a solution only when
-that replay finishes with `SimulationStatus.SUCCESS`. The default API call
-still returns after the first solution; `find_all=True` exhausts the finite
-board search and returns every verified solution in `result.solutions`.
+`solve()` constructs legal connected `RailPlacement` values and replays each
+through the deterministic simulator. A placement is a solution only when that
+replay finishes with `SimulationStatus.SUCCESS`. The default API call returns
+the first solution after removing every individually redundant rail it can
+find; `find_all=True` continues through all candidates produced by the selected
+search policy and remains available for diagnostics.
 
 ```python
 from pathlib import Path
@@ -41,8 +42,8 @@ than a separate solver window. The visual **Cells** workspace continues from
 the calibrated screenshot and in-memory crops. Once every cell is reviewed,
 **Formalize level** compiles the annotations into the validated in-memory
 `Level` after asking for the level's available rail count. **Solve level**
-remains on the same **Workflow** tab and exhausts all legal connected
-placements within that gameplay budget unless the user presses **Stop**.
+remains on the same **Workflow** tab and constructs a connected solution within
+that gameplay budget unless the user presses **Stop**.
 Formalization opens the schematic **Level / solutions** workspace. Only
 simulator-verified solutions are visualized there, as soon as they are found;
 arrow buttons move through every solution retained so far. Statistics are
@@ -53,7 +54,7 @@ port graph, and replay it through M6–M7.
 Each item in `result.solutions` includes its placement, `SimulationResult`,
 event trace, and the candidate number at which it was found. Legacy
 `placement`, `simulation`, and `trace` fields retain the first solution. A
-stopped exhaustive search has status `stopped` and keeps all solutions found
+stopped search has status `stopped` and keeps all solutions found
 before the request. When no placement can be found, the solution fields are
 empty and status is `unsolvable`.
 One placement is shared by every actor, so replay accepts sequential rail reuse.
@@ -68,6 +69,11 @@ in a route. It also rejects every rail orientation with a port facing outside
 the grid or into an obstacle.
 The rear port beneath an actor already standing at the edge is only a virtual
 initial entry and is exempt; the actor's first movement must point in bounds.
+Route history is tracked by `(cell, entry port)`, not by cell alone. The fixed
+rail under a wagon belongs to the topology layer while the wagon occupies the
+dynamic simulation layer, so another wagon—or the same wagon after a loop—may
+traverse that rail after it has been vacated. Re-entering the identical port
+state remains forbidden because it would only repeat a static cycle.
 Interactive formalization exposes the observed straight, curved, and
 three-port switch rails. A switch candidate has one perpendicular branch and
 two mutually opposite main-line ports. The branch connects bidirectionally to
@@ -75,22 +81,58 @@ the selected port, while the other port merges one-way into it. The generic
 topology model retains four-way crossings for future explicit level
 inventories, not as an implicit interactive default.
 
-The search constructs placements recursively from the actor starts. At every
-step it follows the currently reachable port graph and may add a rail only at
-an unoccupied buildable frontier cell through a compatible entry port. It
-never selects disconnected cell sets for later rejection. Partial placements
-reached through different construction orders share one canonical signature.
-Before that recursion, buildable cells without an optimistic port-level route
-to any arrival are removed from the search space. Unassigned cells and switches
-are treated permissively, while fixed topology, oriented arrival entries,
-blocked cells, manual exclusions, and tunnel links remain authoritative. Thus
-the filter can discard regions that cannot approach an exit from its usable
-side without removing a potentially successful route.
+The constructive search grows one component backward from the arrival goal.
+At every step it may add a rail only at an unoccupied buildable frontier cell
+that directly extends topology already connected to that goal. It never builds
+separate wagon components for later merging. Partial placements reached
+through different construction orders share one canonical signature.
+As soon as every required actor-to-goal route exists, the candidate is replayed
+without padding it to an exact rail-count layer. After a successful replay,
+rails are removed one at a time and a removal is retained only when the smaller
+placement still succeeds.
+The default solver first evaluates the known wagon and goal terminals as a
+weighted port graph. It plans the declared arrival order first, then other
+wagon construction orders to expose different merge points. A buildable cell
+carries a construction cost on first use and no additional construction cost
+when a later wagon reuses it. Concrete rail shapes are assigned only after one
+complete goal-to-all-wagons network has been planned. Junctions requiring four
+ports are rejected during routing rather than expanded as placement candidates.
+Every partial cell signature must already match at least one available straight,
+curve, switch, or crossing orientation. If adding a wagon would require an
+impossible set of directed transitions, the graph search tries the next
+weighted route and can backtrack to an earlier wagon instead of discarding one
+finished graph and stopping.
+The selected piece must expose exactly the ports used by the finished network.
+A two-port route cell therefore receives a straight or curve, not a switch with
+an unused branch into an empty neighbour. A switch is considered only after a
+third routed edge actually reaches that cell.
+The connectivity index preserves the switch's directed merge semantics: the
+branch and selected output connect both ways, while the other main-line side
+only merges toward the selected output. This is the same rule used at runtime.
+Movement edges also carry an arrival-priority weight derived from
+`arrival_order`: earlier wagons pay a larger per-step cost and therefore prefer
+shorter paths, while later wagons are biased toward reusing the common network.
+Each later wagon is routed with a strictly greater estimated travel length;
+two wagons entering the shared goal on the same tick would first trigger the
+same-cell collision rule. Pairwise route timing also rejects same-cell occupancy
+and head-on edge swaps before rail-piece assignment. The simulator remains
+authoritative for actual timing and map-controlled delays. Before routing, cells must be reachable from a
+required wagon and able to reach that wagon's oriented goal. A second,
+node-weighted Steiner bound asks
+whether a connected graph containing the candidate cell, every wagon start,
+and the shared goal can still fit the available rail budget. Cells failing
+either test are never presented to the route planner. Unassigned cells and
+switches are treated permissively, while fixed topology, blocked cells, manual
+exclusions, oriented goal entries, and tunnel links remain authoritative.
 This restriction preserves every minimum solution: each rail used by a replay
 is reachable from a start before its first traversal, while a disconnected
 unused rail can be removed to produce a smaller equivalent placement.
 
-The interactive session additionally uses forced buildable cells, optimistic
+The recursive connected-graph search is retained only as an explicit
+`SolverOptions(constructive_fallback=True)` diagnostic fallback; it is disabled
+by default so failure of the weighted planner cannot silently turn into a
+multi-million-state placement enumeration. The interactive session additionally
+uses forced buildable cells, optimistic
 port-connectivity pruning, canonical rail rotations, deterministic heuristic
 ordering, and a per-placement runtime-state cache. These optimizations can
 only discard candidates that cannot succeed; every reported solution is still
@@ -118,14 +160,16 @@ elapsed-time totals in the activity log.
 
 ## Deterministic candidate order
 
-The generator searches zero rails, then one rail, then successively larger
-connected placements up to the level inventory. At each recursive state it
-orders reachable frontier cells by `(row, col)`, piece kinds as `straight`,
+The generator grows one connected graph backward from goal frontiers up to
+the level inventory. For actors that share a goal, a minimum optimistic common
+network supplies a safe lower bound; fixed topology and tunnel links do not
+consume rails. At each recursive state it orders reachable frontier cells by
+`(row, col)`, piece kinds as `straight`,
 `curve`, `switch`, `crossing`, and orientations clockwise. Equivalent
 rotations are omitted: straights use `N` and `E`; switches use four branch
 directions and two opposite selections; crossings use `N`. Per-cell variants
-that point beyond the grid or into an obstacle are omitted. Consequently the
-first solution has the fewest rails and search order is stable between runs.
+that point beyond the grid or into an obstacle are omitted. Search order is
+stable between runs.
 
 The interactive workflow does not set the search-only `max_placements` or
 `max_rails` overrides; the level's rail inventory still limits every legal
@@ -133,7 +177,7 @@ placement as part of the game rules. These overrides remain available to
 bounded API and CLI callers, while `max_ticks` bounds each replay. The GUI can
 show the current candidate number, but not a precomputed exact total: obtaining
 the total with recursive connectivity pruning would require performing the
-same exhaustive traversal a second time. For measurements or regressions,
+same traversal a second time. For measurements or regressions,
 `SolverOptions.baseline()` disables optional pruning, heuristic ordering, and
 runtime caching while retaining constructive frontier generation. Custom
 conservative predicates can be supplied through

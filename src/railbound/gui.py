@@ -221,7 +221,7 @@ _POINT_LABELS = (
 
 
 class _SolverWorker(QObject):
-    """Run exhaustive deterministic search off the GUI thread."""
+    """Run constructive deterministic search off the GUI thread."""
 
     progress = Signal(object)
     solution_found = Signal(object)
@@ -263,7 +263,6 @@ class _SolverWorker(QObject):
                 progress_observer=observe,
                 solution_observer=publish_solution,
                 stop_requested=self._stop_requested.is_set,
-                find_all=True,
             )
             self.result_ready.emit(result)
         except Exception as error:
@@ -804,7 +803,7 @@ class CalibrationWindow(QMainWindow):
         self._solver_stop_pending = False
         self._save_solution_button.setEnabled(False)
         self._show_formal_level()
-        self._solver_status.setText("Searching all valid combinations…")
+        self._solver_status.setText("Constructing and optimizing a connected solution…")
         self._solving_level = level
         thread = QThread(self)
         worker = _SolverWorker(level)
@@ -843,11 +842,12 @@ class CalibrationWindow(QMainWindow):
         self._show_selected_solution()
         self._log_activity(
             f"Found solution {len(self._solver_solutions)} at combination "
-            f"{solution.placements_considered} with {len(solution.placement.rails)} rail(s)."
+            f"{solution.placements_considered} with {len(solution.placement.rails)} rail(s) "
+            f"in {solution.elapsed_seconds:.3f} s."
         )
 
     def _adopt_solver_result(self, result: SolverResult) -> None:
-        """Retain and summarize a completed or stopped exhaustive search."""
+        """Retain and summarize a completed or stopped search."""
         self._solver_result = result
         if result.solutions:
             self._solver_solutions = list(result.solutions)
@@ -871,7 +871,7 @@ class CalibrationWindow(QMainWindow):
 
     @Slot(object)
     def _solver_completed(self, result: object) -> None:
-        """Adopt the final exhaustive-search summary."""
+        """Adopt the final search summary."""
         if not isinstance(result, SolverResult) or self._level != self._solving_level:
             return
         self._adopt_solver_result(result)
@@ -935,7 +935,8 @@ class CalibrationWindow(QMainWindow):
         self._solver_status.setText(
             f"Solution {self._solution_index + 1} of {len(self._solver_solutions)} · "
             f"combination {solution.placements_considered} · "
-            f"{len(solution.placement.rails)} rail(s)"
+            f"{len(solution.placement.rails)} rail(s) · "
+            f"found in {solution.elapsed_seconds:.3f} s"
         )
         self._update_solution_controls()
 
@@ -975,7 +976,7 @@ class CalibrationWindow(QMainWindow):
                 f"Search complete: {len(result.solutions)} verified solution(s)."
             )
         elif result.status is SolverStatus.LIMIT_REACHED:
-            self._solver_status.setText("No solution found before the requested search limit.")
+            self._solver_status.setText("The fast graph planner found no verified solution.")
         else:
             self._solver_status.setText("No valid solution exists on this board.")
 

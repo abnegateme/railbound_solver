@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 from railbound.geometry import CellCoord
 from railbound.level import Level, Port
 from railbound.solver import (
+    CandidateOutcome,
     SolverLimits,
     SolverProgress,
     SolverResult,
@@ -74,7 +75,9 @@ _CHALK_MUTED = QColor("#91a79b")
 _ACCENT = QColor("#efb84a")
 _SOLUTION = QColor("#78c7f2")
 _INTERACTIVE_MAX_TICKS = 10_000
-_SEARCH_PROGRESS_INTERVAL_SECONDS = 0.1
+_MIN_SEARCH_PREVIEW_INTERVAL_SECONDS = 1.0 / 60.0
+_SEARCH_PREVIEW_PERIOD_FRACTION = 0.5
+_ITERATION_PERIOD_SMOOTHING = 0.2
 _PORT_ORDER = (Port.NORTH, Port.EAST, Port.SOUTH, Port.WEST)
 _PORT_LABELS = {
     Port.NORTH: "North ↑",
@@ -220,7 +223,7 @@ QStatusBar {
 
 
 class _SolverThread(QThread):
-    """Own one exhaustive search and its cooperative stop state."""
+    """Own one constructive search and its cooperative stop state."""
 
     progress = Signal(object)
     result_ready = Signal(object)
@@ -238,11 +241,29 @@ class _SolverThread(QThread):
     def run(self) -> None:
         """Execute the search in this thread and publish immutable results."""
         last_preview_at = float("-inf")
+        last_iteration_at: float | None = None
+        average_iteration_period = 0.0
 
         def observe(progress: SolverProgress) -> None:
-            nonlocal last_preview_at
+            nonlocal average_iteration_period, last_iteration_at, last_preview_at
             now = monotonic()
-            if now - last_preview_at < _SEARCH_PROGRESS_INTERVAL_SECONDS:
+            if last_iteration_at is not None:
+                measured_period = now - last_iteration_at
+                if average_iteration_period == 0.0:
+                    average_iteration_period = measured_period
+                else:
+                    average_iteration_period += _ITERATION_PERIOD_SMOOTHING * (
+                        measured_period - average_iteration_period
+                    )
+            last_iteration_at = now
+            preview_interval = max(
+                _MIN_SEARCH_PREVIEW_INTERVAL_SECONDS,
+                average_iteration_period * _SEARCH_PREVIEW_PERIOD_FRACTION,
+            )
+            if (
+                progress.outcome is not CandidateOutcome.SUCCEEDED
+                and now - last_preview_at < preview_interval
+            ):
                 return
             self.progress.emit(progress)
             last_preview_at = now
@@ -253,7 +274,6 @@ class _SolverThread(QThread):
                 SolverLimits(max_ticks=_INTERACTIVE_MAX_TICKS),
                 progress_observer=observe,
                 stop_requested=self._stop_requested.is_set,
-                find_all=True,
             )
             self.result_ready.emit(result)
         except Exception as error:
@@ -1332,7 +1352,7 @@ class WhiteboardWindow(QMainWindow):
         self._set_editor_locked(True)
         auto_excluded = len(level.buildable_cells) - len(searchable_buildable_cells(level))
         suffix = f" · {auto_excluded} unreachable cell(s) skipped" if auto_excluded else ""
-        self._solution_position.setText(f"Searching all solutions…{suffix}")
+        self._solution_position.setText(f"Constructing a connected solution…{suffix}")
         self._search_progress.show()
 
         thread = _SolverThread(level, self)
@@ -1350,12 +1370,34 @@ class WhiteboardWindow(QMainWindow):
         if not isinstance(progress, SolverProgress):
             return
         self._last_solver_progress = progress
+        if progress.outcome in {
+            CandidateOutcome.FAILED,
+            CandidateOutcome.SUCCEEDED,
+        }:
+            self._canvas.set_solution(progress.placement)
         elapsed = (
             monotonic() - self._search_started_at if self._search_started_at is not None else 0.0
         )
         budget = self._solving_level.rail_inventory.total_budget if self._solving_level else None
-        rail_stage = len(progress.placement.rails)
-        stage = f" · rail layer {rail_stage}/{budget}" if budget is not None else ""
+        if progress.target_rail_count is None:
+            rail_count = len(progress.placement.rails)
+            if progress.outcome in {
+                CandidateOutcome.EXPLORING,
+                CandidateOutcome.BRANCH_PRUNED,
+            }:
+                total = f"/{budget}" if budget is not None else ""
+                stage = f" · building partial graph {rail_count}{total} rail(s)"
+            elif progress.outcome in {
+                CandidateOutcome.FAILED,
+                CandidateOutcome.SUCCEEDED,
+            }:
+                stage = f" · fully connected candidate {rail_count} rail(s)"
+            else:
+                stage = f" · rejected optimization trial {rail_count} rail(s)"
+        elif budget is not None:
+            stage = f" · rail layer {progress.rail_layer}/{budget}"
+        else:
+            stage = ""
         self._solution_position.setText(
             f"{self._duration_text(elapsed)} · {progress.search_steps:,} states · "
             f"{progress.placements_considered:,} complete candidates{stage}"
@@ -1390,7 +1432,7 @@ class WhiteboardWindow(QMainWindow):
                 f"{stats.search_steps:,} states explored."
             )
         elif result.status is SolverStatus.LIMIT_REACHED:
-            message = "No solution found before the search limit."
+            message = "The fast graph planner found no verified solution."
         else:
             message = "No valid solution exists within the rail budget."
         self.statusBar().showMessage(message)
@@ -1442,7 +1484,8 @@ class WhiteboardWindow(QMainWindow):
         self._canvas.set_solution(solution.placement)
         self._solution_position.setText(
             f"Solution {self._solution_index + 1} / {len(self._solver_solutions)} · "
-            f"{len(solution.placement.rails)} rail(s)"
+            f"{len(solution.placement.rails)} rail(s) · "
+            f"found in {self._duration_text(solution.elapsed_seconds)}"
         )
         self._update_solution_controls()
 

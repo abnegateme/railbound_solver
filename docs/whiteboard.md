@@ -29,25 +29,79 @@ results. **Save drawing** writes that draft to a versioned JSON document, and
 budget is part of the saved drawing. **New** resets the editor to its initial
 empty grid, default rail budget, rail tool, and unsaved state.
 
-**Solve** validates and formalizes the drawing, then searches every placement
-allowed by the current rail inventory and simulator rules. The search runs in
-the background and can be stopped while retaining solutions already found.
+**Solve** validates and formalizes the drawing, then constructs a connected
+placement allowed by the current rail inventory and simulator rules. The
+search runs in the background and can be stopped while retaining a solution
+already found.
 An indeterminate activity bar reports elapsed time, explored search states,
-complete candidates, and the current rail-count layer; an exact percentage is
-not available without first performing the same recursive search.
+complete candidates, and the size of the partial graph currently being
+constructed; an exact percentage is not available without first performing
+the same recursive search.
+The displayed partial-graph size is construction depth, not a candidate sent
+to replay. A connected candidate is counted only after every wagon has a route
+to its required goal in that same placement.
+Internal partial graphs are reported only as counters and are not drawn as
+solutions. The board displays a candidate only after the same placement has
+connected every wagon to the goal and entered replay. Preview cadence adapts to
+half the measured candidate period and is capped at 60 frames per second;
+newer candidates replace older paint requests instead of accumulating a frame
+queue.
 Every verified solution is available through the previous/next controls and is
-drawn over the same board after the search completes or is stopped. Drawing and
-hover highlighting are locked during search and solution review; choose
+drawn over the same board after the search completes or is stopped. Its caption
+retains the elapsed time at which that solution was found, so the timing remains
+visible after search progress disappears. Drawing and hover highlighting are
+locked during search and solution review; choose
 **Edit level** to clear the solution overlay and resume editing.
 Placeable rails remain limited to straight, curved, and three-way switch pieces.
 The data model reserves four-way topology for possible later levels, but the
 current editor does not allow a fourth side to be selected.
 
-Before generating placements, the solver also removes buildable cells without
-an optimistic port-level route to an arrival. Obstacles, manually excluded
-cells, fixed topology, the arrival's usable entry side, and tunnel links
-participate in that check. This safely skips isolated board regions that cannot
-contribute to any route.
+Before generating placements, the solver removes a buildable cell unless it is
+both reachable from a required wagon and able to reach that wagon's oriented
+goal. It then checks a shared-network lower bound: connecting that cell, every
+wagon, and the goal must fit the available rail count. Obstacles, manually
+excluded cells, fixed topology, the goal's usable entry side, and tunnel links
+participate in these checks. Thus long empty detours that cannot belong to any
+budget-valid solution (including those on 1-11A) never enter route search.
+
+The solver grows one connected graph backward from the goal and replays a
+candidate as soon as that component reaches every wagon. Every intermediate
+placement therefore remains connected to the goal. Once replay succeeds, it
+tries to remove rails one by one; a removal is kept only when the smaller
+placement also succeeds. An optimistic common-network bound still rejects
+branches that cannot connect all wagons sharing a goal within the budget.
+The fast path first treats wagons and the goal as known graph terminals. New
+cells carry a construction cost, reused cells do not, and only after a complete
+shared network is selected does the solver assign concrete rail shapes.
+Rail-shape compatibility is nevertheless enforced while the graph is grown:
+an edge may be added only while every affected cell can still be represented
+by an available straight, curve, or switch. An incompatible cheapest path makes
+the planner try the next path and, when needed, backtrack to an earlier wagon.
+The preliminary connectivity check uses the same directed switch transitions
+as simulation, so a valid merge or branch is not discarded before replay.
+Concrete pieces expose exactly the ports used by the complete network. Thus a
+two-port cell cannot generate switch variants with a dangling arm; it becomes a
+switch only when a routed third edge is present.
+The wagon-number order is planned first and supplies an additional per-step
+weight: wagon 1 is biased toward the shortest arrival, and every later wagon is
+routed with a greater estimated travel length while still preferring the
+already built shared network. Strictly greater lengths are intentional: two
+wagons entering the goal on one tick collide before arrival can be credited.
+The graph planner also compares routes tick by tick and rejects both same-cell
+occupancy and head-on edge swaps before expanding rail-piece variants.
+Exact arrival timing and any map-controlled delay remain subject to simulator
+replay.
+
+The former recursive connected-placement search is available only through the
+explicit `constructive_fallback` solver option. The whiteboard leaves it off,
+so an unsuccessful graph plan does not degrade into an unbounded enumeration
+of partial rail layouts.
+
+A wagon and its starting rail occupy separate logical layers. The rail remains
+part of the permanent graph after the wagon moves, and routes may later revisit
+that cell from another side. The planner prevents only a repeated
+`(cell, entry side)` state, which blocks infinite static loops without treating
+the wagon's initial occupancy as a permanent obstacle.
 
 The current standalone ruleset expects one goal rail. Multiple uniquely
 numbered wagons share that goal and must arrive in wagon-number order. The
