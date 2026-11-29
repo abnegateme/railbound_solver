@@ -28,6 +28,7 @@ from railbound.solver.pruning import (
     forced_placement_cells,
     minimum_required_rails,
     reachable_build_frontier,
+    searchable_buildable_cells,
 )
 from railbound.topology import (
     PlacedRail,
@@ -50,6 +51,7 @@ class SolverStatus(StrEnum):
 class CandidateOutcome(StrEnum):
     """How one visualized state left the deterministic search."""
 
+    EXPLORING = "exploring"
     BRANCH_PRUNED = "branch_pruned"
     PRUNED = "pruned"
     FAILED = "failed"
@@ -122,6 +124,7 @@ class SearchStats:
     custom_placements_pruned: int = 0
     transposition_hits: int = 0
     elapsed_seconds: float = 0.0
+    partial_states_visited: int = 0
 
     @property
     def generated_placements(self) -> int:
@@ -136,6 +139,11 @@ class SearchStats:
             + self.forced_placements_pruned
             + self.custom_placements_pruned
         )
+
+    @property
+    def search_steps(self) -> int:
+        """Return the broadest available count of explored search states."""
+        return max(self.partial_states_visited, self.placements_considered)
 
 
 SolverStatistics = SearchStats
@@ -188,11 +196,12 @@ class SolverProgress:
     simulations: int
     branches_pruned: int = 0
     open_cells: tuple[CellCoord, ...] = ()
+    partial_states_visited: int = 0
 
     @property
     def search_steps(self) -> int:
         """Return a monotonic count suitable for sampling search progress."""
-        return self.placements_considered + self.branches_pruned
+        return max(self.partial_states_visited, self.placements_considered)
 
 
 class SolverProgressObserver(Protocol):
@@ -270,6 +279,7 @@ class _SearchCounters:
     runtime_states_visited: int = 0
     events_emitted: int = 0
     maximum_rails_considered: int = 0
+    partial_states_visited: int = 0
     connectivity_branches_pruned: int = 0
     connectivity_placements_pruned: int = 0
     forced_cells: int = 0
@@ -301,7 +311,7 @@ def iter_placement_candidates(
     if max_rails is not None and max_rails < 0:
         raise ValueError("max_rails must be non-negative or None")
 
-    cells = tuple(sorted(level.buildable_cells, key=_cell_key))
+    cells = tuple(sorted(searchable_buildable_cells(level), key=_cell_key))
     kind_limits = _kind_limits(level)
     capacity = _placement_capacity(level, cells=cells, kind_limits=kind_limits)
     if max_rails is not None:
@@ -338,7 +348,7 @@ def solve(
     started_at = perf_counter()
     natural_capacity = _placement_capacity(
         level,
-        cells=tuple(sorted(level.buildable_cells, key=_cell_key)),
+        cells=tuple(sorted(searchable_buildable_cells(level), key=_cell_key)),
         kind_limits=_kind_limits(level),
     )
     placement_limit = active_limits.max_placements
@@ -501,6 +511,7 @@ def _statistics(counters: _SearchCounters, started_at: float) -> SearchStats:
         runtime_states_visited=counters.runtime_states_visited,
         events_emitted=counters.events_emitted,
         maximum_rails_considered=counters.maximum_rails_considered,
+        partial_states_visited=counters.partial_states_visited,
         connectivity_branches_pruned=counters.connectivity_branches_pruned,
         connectivity_placements_pruned=counters.connectivity_placements_pruned,
         forced_cells=counters.forced_cells,
@@ -527,6 +538,7 @@ def _notify_progress(
             outcome=outcome,
             placements_considered=counters.placements_considered,
             simulations=counters.simulations,
+            partial_states_visited=counters.partial_states_visited,
             branches_pruned=counters.connectivity_branches_pruned,
             open_cells=open_cells,
         )
@@ -543,13 +555,17 @@ def _iter_optimized_candidates(
     stop_requested: SolverStopPredicate | None = None,
 ) -> Iterator[RailPlacement]:
     """Recursively extend the reachable rail frontier and report pruning."""
-    cells = tuple(sorted(level.buildable_cells, key=_cell_key))
+    cells = tuple(sorted(searchable_buildable_cells(level), key=_cell_key))
     kind_limits = _kind_limits(level)
     capacity = _placement_capacity(level, cells=cells, kind_limits=kind_limits)
     if max_rails is not None:
         capacity = min(capacity, max_rails)
 
-    forced = forced_placement_cells(level) if options.forced_placements else frozenset()
+    forced = (
+        forced_placement_cells(level) & frozenset(cells)
+        if options.forced_placements
+        else frozenset()
+    )
     minimum_rails = minimum_required_rails(level) if options.forced_placements else 0
     counters.forced_cells = len(forced)
 
@@ -750,8 +766,9 @@ def _connected_placements_with_rail_count(
     rails: list[PlacedRail] = []
     used_by_kind: dict[RailPieceKind, int] = {}
     seen: set[tuple[tuple[int, int, str, str, str], ...]] = set()
-    buildable_cells = frozenset(level.buildable_cells)
-    rail_capable_cells = level.rail_capable_cells
+    all_buildable_cells = frozenset(level.buildable_cells)
+    buildable_cells = searchable_buildable_cells(level)
+    rail_capable_cells = level.rail_capable_cells - (all_buildable_cells - buildable_cells)
     fixed_ports = _fixed_ports(level)
     all_options = _rail_options(kind_limits)
 
@@ -772,14 +789,32 @@ def _connected_placements_with_rail_count(
         if signature in seen:
             return
         seen.add(signature)
+        if counters is not None:
+            counters.partial_states_visited += 1
 
         partial = RailPlacement(level_id=level.id, rails=ordered_rails)
         remaining = rail_count - len(rails)
         occupied = frozenset(rail.cell for rail in rails)
         missing_forced = forced_cells - occupied
         unoccupied = buildable_cells - occupied
-        frontier = reachable_build_frontier(level, partial) if remaining else ()
+        frontier = (
+            tuple(
+                item
+                for item in reachable_build_frontier(level, partial)
+                if item[0] in buildable_cells
+            )
+            if remaining
+            else ()
+        )
         frontier_cells = tuple(dict.fromkeys(cell for cell, _port in frontier))
+        if counters is not None:
+            _notify_progress(
+                progress_observer,
+                partial,
+                CandidateOutcome.EXPLORING,
+                counters,
+                open_cells=frontier_cells,
+            )
 
         if len(missing_forced) > remaining:
             _report_pruned_branch(partial, frontier_cells)
@@ -929,5 +964,6 @@ __all__ = [
     "SolverStatus",
     "benchmark_search",
     "iter_placement_candidates",
+    "searchable_buildable_cells",
     "solve",
 ]

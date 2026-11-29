@@ -6,13 +6,27 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from railbound.geometry import CellCoord
-from railbound.level import Port
+from railbound.level import (
+    Actor,
+    ArrivalRequirement,
+    Direction,
+    Level,
+    Port,
+    RailInventory,
+    RailPieceCount,
+    Switch,
+    TerrainCell,
+    TrackPiece,
+    TrackTransition,
+    WinCondition,
+)
 
 
 class PrimitiveKind(StrEnum):
     """The basic tools currently available in the editor palette."""
 
     OBSTACLE = "obstacle"
+    EXCLUDED = "excluded"
     RAIL = "rail"
     GOAL = "goal"
     WAGON = "wagon"
@@ -24,15 +38,20 @@ class ObstacleTile:
 
 
 @dataclass(frozen=True, slots=True)
+class ExcludedTile:
+    """A visually empty cell explicitly excluded from placement search."""
+
+
+@dataclass(frozen=True, slots=True)
 class RailTile:
-    """An editable two- or three-port rail and its currently active pair."""
+    """An editable two-, three-, or four-port rail and its primary pair."""
 
     ports: tuple[Port, ...] = (Port.WEST, Port.EAST)
     connection: tuple[Port, Port] = (Port.WEST, Port.EAST)
 
     def __post_init__(self) -> None:
-        if len(self.ports) not in (2, 3):
-            raise ValueError("an editable rail must have two or three ports")
+        if len(self.ports) not in (2, 3, 4):
+            raise ValueError("an editable rail must have two, three, or four ports")
         if len(set(self.ports)) != len(self.ports):
             raise ValueError("rail ports must be unique")
         if self.connection[0] == self.connection[1]:
@@ -60,7 +79,7 @@ class WagonRailTile:
             raise ValueError("a wagon number must be positive")
 
 
-type BoardItem = ObstacleTile | RailTile | GoalRailTile | WagonRailTile
+type BoardItem = ExcludedTile | ObstacleTile | RailTile | GoalRailTile | WagonRailTile
 
 
 @dataclass(slots=True)
@@ -70,9 +89,12 @@ class BoardDraft:
     rows: int = 8
     cols: int = 10
     items: dict[CellCoord, list[BoardItem]] = field(default_factory=dict)
+    rail_budget: int = 3
 
     def __post_init__(self) -> None:
         self._validate_dimensions(self.rows, self.cols)
+        if self.rail_budget < 0:
+            raise ValueError("rail budget must be non-negative")
         if any(not self.contains(cell) for cell in self.items):
             raise ValueError("board items must be inside the grid")
 
@@ -122,3 +144,163 @@ class BoardDraft:
     def _validate_dimensions(rows: int, cols: int) -> None:
         if rows < 1 or cols < 1:
             raise ValueError("board dimensions must be positive")
+
+
+_PORT_ORDER = (Port.NORTH, Port.EAST, Port.SOUTH, Port.WEST)
+_OPPOSITE_PORT = {
+    Port.NORTH: Port.SOUTH,
+    Port.EAST: Port.WEST,
+    Port.SOUTH: Port.NORTH,
+    Port.WEST: Port.EAST,
+}
+
+
+def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level:
+    """Compile an editable whiteboard drawing into a validated solver level."""
+    ordered_items = sorted(board.items.items(), key=lambda entry: (entry[0].row, entry[0].col))
+    wagons = [
+        (cell, item)
+        for cell, items in ordered_items
+        if items and isinstance(item := items[-1], WagonRailTile)
+    ]
+    goals = [
+        (cell, item)
+        for cell, items in ordered_items
+        if items and isinstance(item := items[-1], GoalRailTile)
+    ]
+    if not wagons:
+        raise ValueError("place at least one wagon before solving")
+    if len(goals) != 1:
+        raise ValueError("the current ruleset requires exactly one goal rail")
+    numbers = [wagon.number for _, wagon in wagons]
+    if len(set(numbers)) != len(numbers):
+        raise ValueError("wagon numbers must be unique")
+
+    fixed_tracks: list[TrackPiece] = []
+    switches: list[Switch] = []
+    terrain: list[TerrainCell] = []
+    occupied = set(board.occupied_cells)
+    for cell, items in ordered_items:
+        if not items:
+            continue
+        item = items[-1]
+        cell_id = f"r{cell.row}-c{cell.col}"
+        if isinstance(item, ObstacleTile):
+            terrain.append(TerrainCell(cell=cell, kind="obstacle"))
+        elif isinstance(item, ExcludedTile):
+            terrain.append(TerrainCell(cell=cell, kind="solver-excluded"))
+        elif isinstance(item, RailTile):
+            if len(item.ports) == 3:
+                branch = _switch_branch(item.ports)
+                outputs = tuple(
+                    port for port in _PORT_ORDER if port in item.ports and port is not branch
+                )
+                selected = (
+                    next(port for port in item.connection if port is not branch)
+                    if branch in item.connection
+                    else item.connection[1]
+                )
+                switches.append(
+                    Switch(
+                        id=f"switch-{cell_id}",
+                        cell=cell,
+                        entry_port=branch,
+                        output_ports=(outputs[0], outputs[1]),
+                        initial_output=selected,
+                    )
+                )
+            else:
+                transitions = [
+                    TrackTransition(entry_port=item.connection[0], exit_port=item.connection[1])
+                ]
+                if len(item.ports) == 4:
+                    remaining = tuple(port for port in _PORT_ORDER if port not in item.connection)
+                    transitions.append(
+                        TrackTransition(entry_port=remaining[0], exit_port=remaining[1])
+                    )
+                fixed_tracks.append(
+                    TrackPiece(
+                        id=f"track-{cell_id}",
+                        cell=cell,
+                        ports=item.ports,
+                        transitions=tuple(transitions),
+                    )
+                )
+        elif isinstance(item, WagonRailTile):
+            direction = Port(item.direction.value)
+            fixed_tracks.append(
+                TrackPiece(
+                    id=f"wagon-track-{cell_id}",
+                    cell=cell,
+                    ports=(direction, _OPPOSITE_PORT[direction]),
+                    transitions=(
+                        TrackTransition(
+                            entry_port=direction,
+                            exit_port=_OPPOSITE_PORT[direction],
+                        ),
+                    ),
+                )
+            )
+        elif isinstance(item, GoalRailTile):
+            fixed_tracks.append(
+                TrackPiece(
+                    id=f"goal-track-{cell_id}",
+                    cell=cell,
+                    ports=(item.port,),
+                    transitions=(),
+                )
+            )
+
+    sorted_wagons = sorted(wagons, key=lambda entry: entry[1].number)
+    actors = tuple(
+        Actor(
+            id=f"wagon-{wagon.number}",
+            cell=cell,
+            direction=Direction(wagon.direction.value),
+            number=wagon.number,
+        )
+        for cell, wagon in sorted_wagons
+    )
+    goal_cell, goal = goals[0]
+    actor_ids = tuple(actor.id for actor in actors)
+    return Level(
+        id=level_id,
+        rows=board.rows,
+        cols=board.cols,
+        terrain=tuple(terrain),
+        buildable_cells=tuple(
+            CellCoord(row=row, col=col)
+            for row in range(board.rows)
+            for col in range(board.cols)
+            if CellCoord(row=row, col=col) not in occupied
+        ),
+        fixed_tracks=tuple(fixed_tracks),
+        actors=actors,
+        switches=tuple(switches),
+        rail_inventory=RailInventory(
+            total_budget=board.rail_budget,
+            piece_counts=(
+                RailPieceCount(piece_kind="straight", count=board.rail_budget),
+                RailPieceCount(piece_kind="curve", count=board.rail_budget),
+                RailPieceCount(piece_kind="switch", count=board.rail_budget),
+            ),
+        ),
+        win_condition=WinCondition(
+            required_arrivals=tuple(
+                ArrivalRequirement(
+                    actor_id=actor_id,
+                    target_cell=goal_cell,
+                    entry_port=goal.port,
+                )
+                for actor_id in actor_ids
+            ),
+            arrival_order=actor_ids,
+        ),
+    )
+
+
+def _switch_branch(ports: tuple[Port, ...]) -> Port:
+    """Return the non-collinear side of a valid three-port junction."""
+    if len(ports) != 3:
+        raise ValueError("a switch must have exactly three ports")
+    return next(port for port in ports if _OPPOSITE_PORT[port] not in ports)

@@ -214,6 +214,50 @@ def minimum_required_rails(level: Level) -> int:
     return max(lower_bounds, default=0)
 
 
+def searchable_buildable_cells(level: Level) -> frozenset[CellCoord]:
+    """Return buildable cells with an optimistic port route to an arrival.
+
+    Unassigned cells may connect any two distinct ports, switches may use any
+    branch, and gates are treated as open.  Fixed rail ports, oriented arrival
+    entries, obstacles, exclusions, and tunnel transfers remain authoritative.
+    A cell with no route under this over-approximation cannot participate in a
+    successful placement.
+    """
+    buildable = frozenset(level.buildable_cells)
+    index = _build_traversal_index(
+        level,
+        RailPlacement(level_id=level.id),
+        buildable,
+    )
+    reverse_edges: dict[tuple[CellCoord, Port], set[tuple[CellCoord, Port]]] = {}
+    for cell, ports in index.accepted_ports.items():
+        for port in ports:
+            state = (cell, port)
+            for successor in _successors(level, state, index):
+                reverse_edges.setdefault(successor, set()).add(state)
+
+    target_states = {
+        (requirement.target_cell, port)
+        for requirement in level.win_condition.required_arrivals
+        for port in (
+            (requirement.entry_port,)
+            if requirement.entry_port is not None
+            else index.accepted_ports.get(requirement.target_cell, frozenset())
+        )
+    }
+    queue = deque(target_states)
+    reachable = set(queue)
+    while queue:
+        state = queue.popleft()
+        for predecessor in reverse_edges.get(state, set()):
+            if predecessor not in reachable:
+                reachable.add(predecessor)
+                queue.append(predecessor)
+    return frozenset(
+        cell for cell in buildable if any((cell, port) in reachable for port in _PORTS)
+    )
+
+
 def _build_traversal_index(
     level: Level,
     placement: RailPlacement,
@@ -430,4 +474,5 @@ __all__ = [
     "forced_placement_cells",
     "minimum_required_rails",
     "reachable_build_frontier",
+    "searchable_buildable_cells",
 ]

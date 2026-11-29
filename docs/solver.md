@@ -80,6 +80,12 @@ step it follows the currently reachable port graph and may add a rail only at
 an unoccupied buildable frontier cell through a compatible entry port. It
 never selects disconnected cell sets for later rejection. Partial placements
 reached through different construction orders share one canonical signature.
+Before that recursion, buildable cells without an optimistic port-level route
+to any arrival are removed from the search space. Unassigned cells and switches
+are treated permissively, while fixed topology, oriented arrival entries,
+blocked cells, manual exclusions, and tunnel links remain authoritative. Thus
+the filter can discard regions that cannot approach an exit from its usable
+side without removing a potentially successful route.
 This restriction preserves every minimum solution: each rail used by a replay
 is reachable from a start before its first traversal, while a disconnected
 unused rail can be removed to produce a smaller equivalent placement.

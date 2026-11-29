@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from itertools import combinations
 from math import sin
+from pathlib import Path
+from threading import Event
+from time import monotonic
 from typing import cast
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, QThread, Qt, Signal, Slot
 from PySide6.QtGui import (
     QColor,
+    QCloseEvent,
     QFont,
     QLinearGradient,
     QMouseEvent,
@@ -24,10 +28,13 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QFrame,
+    QFileDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QSpinBox,
@@ -36,22 +43,38 @@ from PySide6.QtWidgets import (
 )
 
 from railbound.geometry import CellCoord
-from railbound.level import Port
+from railbound.level import Level, Port
+from railbound.solver import (
+    SolverLimits,
+    SolverProgress,
+    SolverResult,
+    SolverSolution,
+    SolverStatus,
+    searchable_buildable_cells,
+    solve,
+)
+from railbound.topology import RailPlacement, rail_piece_transitions
 from railbound.whiteboard import (
     BoardDraft,
     BoardItem,
+    ExcludedTile,
     GoalRailTile,
     ObstacleTile,
     PrimitiveKind,
     RailTile,
     WagonRailTile,
+    formalize_board,
 )
+from railbound.whiteboard_io import load_board_draft, save_board_draft
 
 _MAX_GRID_SIZE = 64
 _BOARD_INSET = 48.0
 _CHALK = QColor("#d9e4d9")
 _CHALK_MUTED = QColor("#91a79b")
 _ACCENT = QColor("#efb84a")
+_SOLUTION = QColor("#78c7f2")
+_INTERACTIVE_MAX_TICKS = 10_000
+_SEARCH_PROGRESS_INTERVAL_SECONDS = 0.1
 _PORT_ORDER = (Port.NORTH, Port.EAST, Port.SOUTH, Port.WEST)
 _PORT_LABELS = {
     Port.NORTH: "North ↑",
@@ -196,6 +219,47 @@ QStatusBar {
 """
 
 
+class _SolverThread(QThread):
+    """Own one exhaustive search and its cooperative stop state."""
+
+    progress = Signal(object)
+    result_ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, level: Level, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._level = level
+        self._stop_requested = Event()
+
+    def request_stop(self) -> None:
+        """Request cooperative termination and retain discoveries."""
+        self._stop_requested.set()
+
+    def run(self) -> None:
+        """Execute the search in this thread and publish immutable results."""
+        last_preview_at = float("-inf")
+
+        def observe(progress: SolverProgress) -> None:
+            nonlocal last_preview_at
+            now = monotonic()
+            if now - last_preview_at < _SEARCH_PROGRESS_INTERVAL_SECONDS:
+                return
+            self.progress.emit(progress)
+            last_preview_at = now
+
+        try:
+            result = solve(
+                self._level,
+                SolverLimits(max_ticks=_INTERACTIVE_MAX_TICKS),
+                progress_observer=observe,
+                stop_requested=self._stop_requested.is_set,
+                find_all=True,
+            )
+            self.result_ready.emit(result)
+        except Exception as error:
+            self.failed.emit(f"{type(error).__name__}: {error}")
+
+
 class SketchBoard(QWidget):
     """Responsive chalkboard canvas with deterministic hand-drawn grid lines."""
 
@@ -208,6 +272,8 @@ class SketchBoard(QWidget):
         self._board = board
         self._hovered_cell: CellCoord | None = None
         self._selected_cell: CellCoord | None = None
+        self._placement: RailPlacement | None = None
+        self._locked = False
         self._grid_rect = QRectF()
         self.setMouseTracking(True)
         self.setMinimumSize(480, 360)
@@ -220,6 +286,26 @@ class SketchBoard(QWidget):
         """Refresh the geometry after the draft dimensions change."""
         self._hovered_cell = None
         self.hovered_cell_changed.emit(None)
+        self.update()
+
+    def set_board(self, board: BoardDraft) -> None:
+        """Replace the editable drawing after a load operation."""
+        self._board = board
+        self._selected_cell = None
+        self._placement = None
+        self.board_resized()
+
+    def set_solution(self, placement: RailPlacement | None) -> None:
+        """Overlay one solver placement on the existing drawing."""
+        self._placement = placement
+        self.update()
+
+    def set_locked(self, locked: bool) -> None:
+        """Block drawing gestures while search results are being viewed."""
+        self._locked = locked
+        if self._hovered_cell is not None:
+            self._hovered_cell = None
+            self.hovered_cell_changed.emit(None)
         self.update()
 
     def select_cell(self, cell: CellCoord | None) -> None:
@@ -242,10 +328,13 @@ class SketchBoard(QWidget):
         self._paint_hover(painter)
         self._paint_grid(painter)
         self._paint_items(painter)
+        self._paint_solution(painter)
         self._paint_selection(painter)
         self._paint_labels(painter)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._locked:
+            return
         cell = self._cell_at(event.position())
         if cell == self._hovered_cell:
             return
@@ -254,6 +343,8 @@ class SketchBoard(QWidget):
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._locked:
+            return
         cell = self._cell_at(event.position())
         if cell is None:
             return
@@ -347,7 +438,7 @@ class SketchBoard(QWidget):
         return path
 
     def _paint_hover(self, painter: QPainter) -> None:
-        if self._hovered_cell is None:
+        if self._locked or self._hovered_cell is None:
             return
         cell_width = self._grid_rect.width() / self._board.cols
         cell_height = self._grid_rect.height() / self._board.rows
@@ -369,12 +460,38 @@ class SketchBoard(QWidget):
             item = items[-1]
             if isinstance(item, ObstacleTile):
                 self._paint_obstacle(painter, area)
+            elif isinstance(item, ExcludedTile):
+                self._paint_excluded(painter, area)
             elif isinstance(item, RailTile):
                 self._paint_rail(painter, area, item)
             elif isinstance(item, GoalRailTile):
                 self._paint_goal(painter, area, item)
             elif isinstance(item, WagonRailTile):
                 self._paint_wagon(painter, area, item)
+
+    def _paint_solution(self, painter: QPainter) -> None:
+        if self._placement is None:
+            return
+        for rail in self._placement.rails:
+            area = self._cell_rect(rail.cell).adjusted(5.0, 5.0, -5.0, -5.0)
+            ports = {
+                port
+                for transition in rail_piece_transitions(
+                    rail.piece_kind, rail.orientation, rail.switch_output
+                )
+                for port in (transition.entry_port, transition.exit_port)
+            }
+            active = ports
+            if rail.switch_output is not None:
+                active = {rail.orientation, rail.switch_output}
+            for port in ports:
+                color = QColor(_SOLUTION)
+                if port not in active:
+                    color.setAlpha(115)
+                self._draw_rail_arm(painter, area, port, color)
+            painter.setBrush(QColor("#1b332a"))
+            painter.setPen(QPen(_SOLUTION, 2.5))
+            painter.drawEllipse(area.center(), 4.5, 4.5)
 
     def _paint_obstacle(self, painter: QPainter, area: QRectF) -> None:
         painter.save()
@@ -401,6 +518,19 @@ class SketchBoard(QWidget):
         )
         painter.restore()
 
+    def _paint_excluded(self, painter: QPainter, area: QRectF) -> None:
+        painter.save()
+        color = QColor(_CHALK_MUTED)
+        color.setAlpha(145)
+        painter.setBrush(QColor(20, 34, 29, 105))
+        painter.setPen(QPen(color, 1.8, Qt.PenStyle.DashLine))
+        painter.drawRoundedRect(area.adjusted(3.0, 3.0, -3.0, -3.0), 5.0, 5.0)
+        painter.drawLine(area.topLeft() + QPointF(8.0, 8.0), area.bottomRight() - QPointF(8.0, 8.0))
+        painter.drawLine(
+            area.topRight() + QPointF(-8.0, 8.0), area.bottomLeft() + QPointF(8.0, -8.0)
+        )
+        painter.restore()
+
     def _paint_rail(self, painter: QPainter, area: QRectF, rail: RailTile) -> None:
         painter.save()
         active = frozenset(rail.connection)
@@ -410,7 +540,7 @@ class SketchBoard(QWidget):
             self._draw_rail_arm(painter, area, port, color)
         center = area.center()
         painter.setBrush(QColor("#1b332a"))
-        painter.setPen(QPen(_ACCENT if len(rail.ports) == 3 else _CHALK, 2.0))
+        painter.setPen(QPen(_ACCENT if len(rail.ports) >= 3 else _CHALK, 2.0))
         painter.drawEllipse(center, 4.0, 4.0)
         painter.restore()
 
@@ -587,6 +717,15 @@ class WhiteboardWindow(QMainWindow):
         self._active_tool: PrimitiveKind | str = PrimitiveKind.RAIL
         self._selected_cell: CellCoord | None = None
         self._updating_inspector = False
+        self._draft_path: Path | None = None
+        self._solver_thread: _SolverThread | None = None
+        self._solver_result: SolverResult | None = None
+        self._solver_solutions: list[SolverSolution] = []
+        self._solution_index = -1
+        self._solving_level: Level | None = None
+        self._solver_stop_pending = False
+        self._search_started_at: float | None = None
+        self._last_solver_progress: SolverProgress | None = None
         self.setWindowTitle("Railbound Whiteboard")
         self.resize(1420, 860)
         self.setMinimumSize(980, 640)
@@ -602,6 +741,14 @@ class WhiteboardWindow(QMainWindow):
         self.setCentralWidget(root)
         self._sync_controls()
         self._update_inspector()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Avoid destroying a worker thread during an active search."""
+        if self._solver_thread is not None and self._solver_thread.isRunning():
+            self.statusBar().showMessage("Stop the active search before closing the window.")
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _build_header(self) -> QWidget:
         header = QFrame()
@@ -625,11 +772,24 @@ class WhiteboardWindow(QMainWindow):
         self._grid_badge.setObjectName("gridBadge")
         layout.addWidget(self._grid_badge)
 
-        solve = QPushButton("Solve")
-        solve.setObjectName("calculateButton")
-        solve.setToolTip("Solver integration will be added in the next step")
-        solve.clicked.connect(self._show_solver_placeholder)
-        layout.addWidget(solve)
+        self._new_button = QPushButton("New")
+        self._new_button.clicked.connect(self._new_drawing)
+        layout.addWidget(self._new_button)
+        self._load_button = QPushButton("Load drawing…")
+        self._load_button.clicked.connect(self._load_drawing)
+        layout.addWidget(self._load_button)
+        self._save_button = QPushButton("Save drawing…")
+        self._save_button.clicked.connect(self._save_drawing)
+        layout.addWidget(self._save_button)
+        self._edit_button = QPushButton("Edit level")
+        self._edit_button.clicked.connect(self._resume_editing)
+        self._edit_button.setEnabled(False)
+        layout.addWidget(self._edit_button)
+        self._solve_button = QPushButton("Solve")
+        self._solve_button.setObjectName("calculateButton")
+        self._solve_button.setToolTip("Find and retain every verified solution")
+        self._solve_button.clicked.connect(self._solve_level)
+        layout.addWidget(self._solve_button)
         return header
 
     def _build_workspace(self) -> QWidget:
@@ -653,6 +813,13 @@ class WhiteboardWindow(QMainWindow):
         controls.addWidget(self._label("COLUMNS"))
         self._cols_input = self._dimension_input(self._board.cols)
         controls.addWidget(self._cols_input)
+        controls.addSpacing(8)
+        controls.addWidget(self._label("AVAILABLE RAILS"))
+        self._rail_budget_input = QSpinBox()
+        self._rail_budget_input.setRange(0, _MAX_GRID_SIZE * _MAX_GRID_SIZE)
+        self._rail_budget_input.setValue(self._board.rail_budget)
+        self._rail_budget_input.valueChanged.connect(self._rail_budget_changed)
+        controls.addWidget(self._rail_budget_input)
         controls.addStretch()
         self._board_meta = QLabel()
         self._board_meta.setObjectName("boardMeta")
@@ -674,14 +841,38 @@ class WhiteboardWindow(QMainWindow):
         hint.move(18, 18)
         self._hint = hint
         center_layout.addWidget(canvas_frame, stretch=1)
+
+        solution_controls = QHBoxLayout()
+        self._previous_solution_button = QPushButton("← Previous")
+        self._previous_solution_button.clicked.connect(self._show_previous_solution)
+        solution_controls.addWidget(self._previous_solution_button)
+        self._solution_position = QLabel("No solutions yet")
+        self._solution_position.setObjectName("boardMeta")
+        solution_controls.addWidget(self._solution_position)
+        self._next_solution_button = QPushButton("Next →")
+        self._next_solution_button.clicked.connect(self._show_next_solution)
+        solution_controls.addWidget(self._next_solution_button)
+        solution_controls.addStretch()
+        self._search_progress = QProgressBar()
+        self._search_progress.setRange(0, 0)
+        self._search_progress.setTextVisible(False)
+        self._search_progress.setFixedWidth(130)
+        self._search_progress.hide()
+        solution_controls.addWidget(self._search_progress)
+        self._stop_button = QPushButton("Stop search")
+        self._stop_button.clicked.connect(self._stop_solver)
+        solution_controls.addWidget(self._stop_button)
+        center_layout.addLayout(solution_controls)
         layout.addWidget(center, stretch=1)
-        layout.addWidget(self._build_inspector())
+        self._inspector_panel = self._build_inspector()
+        layout.addWidget(self._inspector_panel)
 
         self._rows_input.valueChanged.connect(self._resize_board)
         self._cols_input.valueChanged.connect(self._resize_board)
         self._canvas.hovered_cell_changed.connect(self._hover_changed)
         self._canvas.cell_clicked.connect(self._cell_clicked)
         self._canvas.cell_erase_requested.connect(self._erase_cell)
+        self._update_solution_controls()
         return workspace
 
     def _build_palette(self) -> QWidget:
@@ -705,6 +896,7 @@ class WhiteboardWindow(QMainWindow):
         self._tool_group.setExclusive(True)
         tools: tuple[tuple[str, str], ...] = (
             (PrimitiveKind.OBSTACLE.value, "▰  Obstacle"),
+            (PrimitiveKind.EXCLUDED.value, "⊘  Exclude from search"),
             (PrimitiveKind.RAIL.value, "═  Empty rail"),
             (PrimitiveKind.GOAL.value, "◎  Goal rail"),
             (PrimitiveKind.WAGON.value, "▣  Wagon rail"),
@@ -728,6 +920,7 @@ class WhiteboardWindow(QMainWindow):
         tip.setObjectName("panelNote")
         tip.setWordWrap(True)
         layout.addWidget(tip)
+        self._palette_panel = panel
         return panel
 
     def _build_inspector(self) -> QWidget:
@@ -839,6 +1032,10 @@ class WhiteboardWindow(QMainWindow):
         self._sync_controls()
         self._canvas.board_resized()
 
+    def _rail_budget_changed(self, value: int) -> None:
+        self._board.rail_budget = value
+        self._sync_controls()
+
     def _sync_controls(self) -> None:
         self._rows_input.blockSignals(True)
         self._cols_input.blockSignals(True)
@@ -846,6 +1043,9 @@ class WhiteboardWindow(QMainWindow):
         self._cols_input.setMinimum(self._board.minimum_cols)
         self._rows_input.setValue(self._board.rows)
         self._cols_input.setValue(self._board.cols)
+        self._rail_budget_input.blockSignals(True)
+        self._rail_budget_input.setValue(self._board.rail_budget)
+        self._rail_budget_input.blockSignals(False)
         self._rows_input.blockSignals(False)
         self._cols_input.blockSignals(False)
         self._grid_badge.setText(f"{self._board.rows} × {self._board.cols} GRID")
@@ -867,11 +1067,14 @@ class WhiteboardWindow(QMainWindow):
         if self._active_tool == "eraser":
             self._erase_cell(cell)
             return
-        if self._board.item_at(cell) is not None:
+        existing = self._board.item_at(cell)
+        if existing is not None:
             self._select_cell(cell)
             return
         if self._active_tool is PrimitiveKind.OBSTACLE:
             item = ObstacleTile()
+        elif self._active_tool is PrimitiveKind.EXCLUDED:
+            item = ExcludedTile()
         elif self._active_tool is PrimitiveKind.RAIL:
             item = RailTile()
         elif self._active_tool is PrimitiveKind.GOAL:
@@ -920,7 +1123,7 @@ class WhiteboardWindow(QMainWindow):
 
             if isinstance(item, RailTile):
                 self._inspector_note.setText(
-                    "Enable two or three exits. A triple also has an active route."
+                    "Enable two or three exits. A junction retains its primary route."
                 )
                 for port, button in self._port_buttons.items():
                     button.setChecked(port in item.ports)
@@ -940,6 +1143,10 @@ class WhiteboardWindow(QMainWindow):
                 self._wagon_number.setValue(item.number)
             elif isinstance(item, ObstacleTile):
                 self._inspector_note.setText("Obstacle · this cell is blocked.")
+            elif isinstance(item, ExcludedTile):
+                self._inspector_note.setText(
+                    "Excluded · the solver will never place a rail in this cell."
+                )
             else:
                 self._inspector_note.setText("Place or select a primitive to edit it here.")
         finally:
@@ -961,8 +1168,10 @@ class WhiteboardWindow(QMainWindow):
             self._port_buttons[changed_port].setChecked(not checked)
             return
         connection = item.connection
-        if any(port not in selected for port in connection):
-            connection = cast(tuple[Port, Port], tuple(selected[:2]))
+        if any(port not in selected for port in connection) or not self._connection_is_valid(
+            tuple(selected), connection
+        ):
+            connection = self._default_connection(tuple(selected))
         self._replace_selected(RailTile(tuple(selected), connection))
 
     def _refresh_connection_options(
@@ -972,6 +1181,8 @@ class WhiteboardWindow(QMainWindow):
         self._rail_connection.clear()
         selected_index = 0
         for first, second in combinations(ports, 2):
+            if not self._connection_is_valid(ports, (first, second)):
+                continue
             label = f"{first.value} ↔ {second.value}"
             value = f"{first.value}:{second.value}"
             self._rail_connection.addItem(label, value)
@@ -979,9 +1190,9 @@ class WhiteboardWindow(QMainWindow):
                 selected_index = self._rail_connection.count() - 1
         self._rail_connection.setCurrentIndex(selected_index)
         self._rail_connection.blockSignals(False)
-        is_triple = len(ports) == 3
-        self._connection_label.setVisible(is_triple)
-        self._rail_connection.setVisible(is_triple)
+        has_primary_route = len(ports) >= 3
+        self._connection_label.setVisible(has_primary_route)
+        self._rail_connection.setVisible(has_primary_route)
 
     def _rail_connection_changed(self) -> None:
         if self._updating_inspector or self._rail_connection.currentData() is None:
@@ -1015,10 +1226,269 @@ class WhiteboardWindow(QMainWindow):
         self._board.place(self._selected_cell, item)
         self._board_changed()
 
-    def _show_solver_placeholder(self) -> None:
-        self.statusBar().showMessage(
-            "Solver integration is the next step; the board draft is ready for it.", 5000
+    @staticmethod
+    def _connection_is_valid(ports: tuple[Port, ...], connection: tuple[Port, Port]) -> bool:
+        return all(port in ports for port in connection)
+
+    @classmethod
+    def _default_connection(cls, ports: tuple[Port, ...]) -> tuple[Port, Port]:
+        return cast(
+            tuple[Port, Port],
+            next(
+                pair
+                for pair in combinations(ports, 2)
+                if cls._connection_is_valid(ports, cast(tuple[Port, Port], pair))
+            ),
         )
+
+    def _save_drawing(self) -> None:
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save whiteboard drawing",
+            str(self._draft_path or Path("level-drawing.json")),
+            "Whiteboard drawings (*.json)",
+        )
+        if not selected:
+            return
+        path = Path(selected).with_suffix(".json")
+        try:
+            save_board_draft(self._board, path)
+        except (OSError, TypeError, ValueError) as error:
+            self._show_error(f"Could not save drawing: {error}")
+            return
+        self._draft_path = path
+        self.statusBar().showMessage(f"Saved drawing to {path}", 5000)
+
+    def _new_drawing(self) -> None:
+        if self._solver_thread is not None:
+            return
+        self._draft_path = None
+        self._board = BoardDraft()
+        self._selected_cell = None
+        self._active_tool = PrimitiveKind.RAIL
+        self._solving_level = None
+        self._solver_stop_pending = False
+        for tool_id, tool in self._tool_ids.items():
+            if tool is PrimitiveKind.RAIL:
+                button = self._tool_group.button(tool_id)
+                if button is not None:
+                    button.setChecked(True)
+                break
+        self._canvas.set_board(self._board)
+        self._resume_editing()
+        self._sync_controls()
+        self._update_inspector()
+        self.statusBar().showMessage("Started a new drawing", 3000)
+
+    def _load_drawing(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load whiteboard drawing",
+            str(self._draft_path.parent if self._draft_path is not None else Path.cwd()),
+            "Whiteboard drawings (*.json)",
+        )
+        if not selected:
+            return
+        path = Path(selected)
+        try:
+            board = load_board_draft(path)
+        except (OSError, TypeError, ValueError) as error:
+            self._show_error(f"Could not load drawing: {error}")
+            return
+        if any(
+            isinstance(item := board.item_at(cell), RailTile) and len(item.ports) == 4
+            for cell in board.occupied_cells
+        ):
+            self._show_error(
+                "This drawing contains a reserved four-way rail, which is not available "
+                "in the current editor ruleset."
+            )
+            return
+        self._draft_path = path
+        self._board = board
+        self._selected_cell = None
+        self._canvas.set_board(board)
+        self._resume_editing()
+        self._sync_controls()
+        self._update_inspector()
+        self.statusBar().showMessage(f"Loaded drawing from {path}", 5000)
+
+    def _solve_level(self) -> None:
+        if self._solver_thread is not None:
+            return
+        try:
+            level = formalize_board(self._board)
+        except ValueError as error:
+            self._show_error(f"The drawing cannot be solved yet: {error}")
+            return
+        self._solver_result = None
+        self._solver_solutions.clear()
+        self._solution_index = -1
+        self._solving_level = level
+        self._solver_stop_pending = False
+        self._search_started_at = monotonic()
+        self._last_solver_progress = None
+        self._canvas.set_solution(None)
+        self._set_editor_locked(True)
+        auto_excluded = len(level.buildable_cells) - len(searchable_buildable_cells(level))
+        suffix = f" · {auto_excluded} unreachable cell(s) skipped" if auto_excluded else ""
+        self._solution_position.setText(f"Searching all solutions…{suffix}")
+        self._search_progress.show()
+
+        thread = _SolverThread(level, self)
+        thread.progress.connect(self._solver_progressed)
+        thread.result_ready.connect(self._solver_completed)
+        thread.failed.connect(self._solver_failed)
+        thread.finished.connect(self._solver_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._solver_thread = thread
+        self._update_solution_controls()
+        thread.start()
+
+    @Slot(object)
+    def _solver_progressed(self, progress: object) -> None:
+        if not isinstance(progress, SolverProgress):
+            return
+        self._last_solver_progress = progress
+        elapsed = (
+            monotonic() - self._search_started_at if self._search_started_at is not None else 0.0
+        )
+        budget = self._solving_level.rail_inventory.total_budget if self._solving_level else None
+        rail_stage = len(progress.placement.rails)
+        stage = f" · rail layer {rail_stage}/{budget}" if budget is not None else ""
+        self._solution_position.setText(
+            f"{self._duration_text(elapsed)} · {progress.search_steps:,} states · "
+            f"{progress.placements_considered:,} complete candidates{stage}"
+        )
+
+    @Slot(object)
+    def _solver_completed(self, result: object) -> None:
+        if not isinstance(result, SolverResult):
+            return
+        self._solver_result = result
+        self._solver_solutions = list(result.solutions)
+        if self._solver_solutions:
+            self._solution_index = min(
+                max(self._solution_index, 0), len(self._solver_solutions) - 1
+            )
+            self._show_selected_solution()
+        else:
+            self._solution_index = -1
+            self._canvas.set_solution(None)
+        stats = result.statistics
+        if result.status is SolverStatus.STOPPED:
+            message = (
+                f"Stopped after {stats.search_steps:,} search states in "
+                f"{self._duration_text(stats.elapsed_seconds)} "
+                f"({stats.placements_considered:,} complete candidates); "
+                f"retained {len(result.solutions)} solution(s)."
+            )
+        elif result.solved:
+            message = (
+                f"Search complete in {self._duration_text(stats.elapsed_seconds)}: "
+                f"{len(result.solutions)} verified solution(s), "
+                f"{stats.search_steps:,} states explored."
+            )
+        elif result.status is SolverStatus.LIMIT_REACHED:
+            message = "No solution found before the search limit."
+        else:
+            message = "No valid solution exists within the rail budget."
+        self.statusBar().showMessage(message)
+        if not self._solver_solutions:
+            self._solution_position.setText(message)
+        self._solving_level = None
+
+    @Slot(str)
+    def _solver_failed(self, message: str) -> None:
+        self._solving_level = None
+        self._show_error(f"Could not solve the drawing: {message}")
+
+    @Slot()
+    def _solver_thread_finished(self) -> None:
+        self._solver_thread = None
+        self._solver_stop_pending = False
+        self._search_started_at = None
+        self._last_solver_progress = None
+        self._search_progress.hide()
+        self._set_editor_locked(bool(self._solver_solutions))
+        self._update_solution_controls()
+
+    def _stop_solver(self) -> None:
+        if self._solver_thread is None:
+            return
+        self._solver_stop_pending = True
+        self._solver_thread.request_stop()
+        self._stop_button.setEnabled(False)
+        progress = self._last_solver_progress
+        searched = f" after {progress.search_steps:,} states" if progress is not None else ""
+        self._solution_position.setText(
+            f"Stopping{searched} · retaining {len(self._solver_solutions)} solution(s)…"
+        )
+
+    def _show_previous_solution(self) -> None:
+        if self._solution_index > 0:
+            self._solution_index -= 1
+            self._show_selected_solution()
+
+    def _show_next_solution(self) -> None:
+        if self._solution_index + 1 < len(self._solver_solutions):
+            self._solution_index += 1
+            self._show_selected_solution()
+
+    def _show_selected_solution(self) -> None:
+        if not (0 <= self._solution_index < len(self._solver_solutions)):
+            return
+        solution = self._solver_solutions[self._solution_index]
+        self._canvas.set_solution(solution.placement)
+        self._solution_position.setText(
+            f"Solution {self._solution_index + 1} / {len(self._solver_solutions)} · "
+            f"{len(solution.placement.rails)} rail(s)"
+        )
+        self._update_solution_controls()
+
+    def _update_solution_controls(self) -> None:
+        count = len(self._solver_solutions)
+        position = self._solution_index + 1 if self._solution_index >= 0 else 0
+        self._previous_solution_button.setEnabled(position > 1)
+        self._next_solution_button.setEnabled(0 < position < count)
+        self._stop_button.setEnabled(
+            self._solver_thread is not None and not self._solver_stop_pending
+        )
+        self._edit_button.setEnabled(self._solver_thread is None and bool(count))
+
+    def _set_editor_locked(self, locked: bool) -> None:
+        self._palette_panel.setEnabled(not locked)
+        self._inspector_panel.setEnabled(not locked)
+        self._rows_input.setEnabled(not locked)
+        self._cols_input.setEnabled(not locked)
+        self._rail_budget_input.setEnabled(not locked)
+        self._new_button.setEnabled(not locked)
+        self._load_button.setEnabled(not locked)
+        self._solve_button.setEnabled(not locked)
+        self._canvas.set_locked(locked)
+
+    def _resume_editing(self) -> None:
+        if self._solver_thread is not None:
+            return
+        self._solver_result = None
+        self._solver_solutions.clear()
+        self._solution_index = -1
+        self._canvas.set_solution(None)
+        self._set_editor_locked(False)
+        self._solution_position.setText("No solutions yet")
+        self._update_solution_controls()
+
+    def _show_error(self, message: str) -> None:
+        QMessageBox.critical(self, "Railbound Whiteboard", message)
+
+    @staticmethod
+    def _duration_text(seconds: float) -> str:
+        total_seconds = max(0, int(seconds))
+        minutes, remaining_seconds = divmod(total_seconds, 60)
+        hours, remaining_minutes = divmod(minutes, 60)
+        if hours:
+            return f"{hours:d}:{remaining_minutes:02d}:{remaining_seconds:02d}"
+        return f"{remaining_minutes:02d}:{remaining_seconds:02d}"
 
     def _hover_changed(self, cell: CellCoord | None) -> None:
         if cell is None:
