@@ -71,11 +71,10 @@ Every actor cell contains a fixed straight aligned with the actor direction.
 Every arrival target contains a fixed one-port terminal matching its required
 `entry_port`. Neither kind of cell is buildable or may contain a switch, but
 its fixed topology may be entered again on a later tick. Ports on fixed tracks,
-switches, tunnels, and arrival requirements must face another in-bounds cell;
-the level cannot describe track beyond the grid. The sole exception is the
-rear orientation port beneath a starting actor: it is a virtual origin for a
-car already standing on that rail, not a constructed connection outside the
-board. The actor's forward direction must still lead to an in-bounds cell.
+switches, tunnels, and arrival requirements must face an in-bounds rail-capable
+cell. The rear port beneath a starting actor is a virtual origin for a car
+already standing on that rail; it may face an obstacle or the board edge. The
+actor's forward direction must still lead to an in-bounds rail-capable cell.
 In interactive annotation the goal field stores the wagon's arrival direction;
 formalization converts it to the opposite cell-edge `entry_port`.
 

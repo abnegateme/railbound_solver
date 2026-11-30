@@ -316,10 +316,9 @@ class Level(_FrozenModel):
         }
         for track in self.fixed_tracks:
             for port in track.ports:
-                neighbour = self._neighbour_cell(track.cell, port)
-                if (_cell_key(track.cell), port) in actor_rear_ports and not self.is_in_bounds(
-                    neighbour
-                ):
+                # The wagon already occupies this track; its rear port can be
+                # a virtual origin even beside an obstacle or the board edge.
+                if (_cell_key(track.cell), port) in actor_rear_ports:
                     continue
                 self._validate_inward_port(track.cell, port, f"fixed track {track.id!r}")
         for switch in self.switches:
