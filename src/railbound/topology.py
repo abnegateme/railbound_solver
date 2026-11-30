@@ -98,6 +98,7 @@ class ConnectionKind(StrEnum):
 
     INTERNAL = "internal"
     ADJACENT = "adjacent"
+    TUNNEL = "tunnel"
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +125,7 @@ class CompiledPiece:
     cell: CellCoord
     ports: tuple[Port, ...]
     transitions: tuple[TrackTransition, ...]
-    source: Literal["fixed", "placement"]
+    source: Literal["fixed", "placement", "tunnel"]
     id: str | None = None
     piece_kind: RailPieceKind | None = None
     orientation: Port | None = None
@@ -144,9 +145,8 @@ class CompiledPiece:
 class CompiledBoard:
     """Static port graph plus immutable definitions of dynamic devices.
 
-    Each port appears in at most one internal connection and at most one
-    adjacency connection.  The two connection kinds stay separate so callers
-    can distinguish travelling through a rail from crossing a cell boundary.
+    Internal rail, adjacent-cell and remote tunnel edges are kept separate.
+    Each port appears in at most one internal and one adjacency connection.
     """
 
     level_id: str
@@ -158,6 +158,7 @@ class CompiledBoard:
     boundary_exits: tuple[PortNode, ...]
     unconnected_ports: tuple[PortNode, ...]
     connected_components: tuple[tuple[PortNode, ...], ...]
+    tunnel_connections: tuple[PortConnection, ...] = ()
     switches: tuple[Switch, ...] = ()
     buttons: tuple[Button, ...] = ()
     gates: tuple[Gate, ...] = ()
@@ -191,6 +192,7 @@ class CompiledBoard:
         connections = (
             *self.internal_connections,
             *self.adjacency_connections,
+            *self.tunnel_connections,
         )
         return tuple(
             connection
@@ -393,6 +395,7 @@ def compile_board(level: Level, placement: RailPlacement) -> CompiledBoard:
             (
                 *(_compile_fixed_piece(track) for track in level.fixed_tracks),
                 *(_compile_placed_rail(rail) for rail in placement.rails),
+                *(_compile_tunnel_endpoint(endpoint) for endpoint in level.tunnel_endpoints),
             ),
             key=lambda piece: _cell_key(piece.cell),
         )
@@ -424,6 +427,23 @@ def compile_board(level: Level, placement: RailPlacement) -> CompiledBoard:
             key=_connection_key,
         )
     )
+    endpoints_by_pair: dict[str, list[TunnelEndpoint]] = {}
+    for endpoint in level.tunnel_endpoints:
+        endpoints_by_pair.setdefault(endpoint.pair_id, []).append(endpoint)
+    tunnel_connections = tuple(
+        sorted(
+            {
+                _connection(
+                    PortNode(first.cell, first.entry_port),
+                    PortNode(second.cell, second.exit_port),
+                    ConnectionKind.TUNNEL,
+                )
+                for endpoints in endpoints_by_pair.values()
+                for first, second in (endpoints, endpoints[::-1])
+            },
+            key=_connection_key,
+        )
+    )
     connected_adjacency_nodes = {
         node
         for connection in adjacency_connections
@@ -437,7 +457,7 @@ def compile_board(level: Level, placement: RailPlacement) -> CompiledBoard:
     unconnected_ports = tuple(node for node in nodes if node not in connected_adjacency_nodes)
     connected_components = _components(
         nodes,
-        (*internal_connections, *adjacency_connections),
+        (*internal_connections, *adjacency_connections, *tunnel_connections),
     )
     return CompiledBoard(
         level_id=level.id,
@@ -449,6 +469,7 @@ def compile_board(level: Level, placement: RailPlacement) -> CompiledBoard:
         boundary_exits=boundary_exits,
         unconnected_ports=unconnected_ports,
         connected_components=connected_components,
+        tunnel_connections=tunnel_connections,
         switches=(
             *level.switches,
             *(
@@ -471,6 +492,17 @@ def _compile_fixed_piece(track: TrackPiece) -> CompiledPiece:
         transitions=tuple(sorted(track.transitions, key=_transition_key)),
         source="fixed",
         id=track.id,
+    )
+
+
+def _compile_tunnel_endpoint(endpoint: TunnelEndpoint) -> CompiledPiece:
+    """Expose a tunnel mouth as a fixed port node of the remote rail edge."""
+    return CompiledPiece(
+        cell=endpoint.cell,
+        ports=tuple(sorted({endpoint.entry_port, endpoint.exit_port}, key=_PORT_RANK.__getitem__)),
+        transitions=(),
+        source="tunnel",
+        id=endpoint.id,
     )
 
 

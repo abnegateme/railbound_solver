@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -18,6 +19,7 @@ from railbound.level import (
     TerrainCell,
     TrackPiece,
     TrackTransition,
+    TunnelEndpoint,
     WinCondition,
 )
 
@@ -30,6 +32,7 @@ class PrimitiveKind(StrEnum):
     RAIL = "rail"
     GOAL = "goal"
     WAGON = "wagon"
+    TUNNEL = "tunnel"
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +82,19 @@ class WagonRailTile:
             raise ValueError("a wagon number must be positive")
 
 
-type BoardItem = ExcludedTile | ObstacleTile | RailTile | GoalRailTile | WagonRailTile
+@dataclass(frozen=True, slots=True)
+class TunnelTile:
+    """One occupied tunnel mouth, paired by a single uppercase letter."""
+
+    pair_id: str = "A"
+    port: Port = Port.WEST
+
+    def __post_init__(self) -> None:
+        if len(self.pair_id) != 1 or not "A" <= self.pair_id <= "Z":
+            raise ValueError("a tunnel pair must have one letter from A to Z")
+
+
+type BoardItem = ExcludedTile | ObstacleTile | RailTile | GoalRailTile | WagonRailTile | TunnelTile
 
 
 @dataclass(slots=True)
@@ -175,6 +190,15 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
     numbers = [wagon.number for _, wagon in wagons]
     if len(set(numbers)) != len(numbers):
         raise ValueError("wagon numbers must be unique")
+    tunnels = [
+        (cell, item)
+        for cell, items in ordered_items
+        if items and isinstance(item := items[-1], TunnelTile)
+    ]
+    tunnel_counts = Counter(item.pair_id for _, item in tunnels)
+    invalid_pairs = sorted(label for label, count in tunnel_counts.items() if count != 2)
+    if invalid_pairs:
+        raise ValueError(f"tunnel {invalid_pairs[0]} must have exactly two exits")
 
     fixed_tracks: list[TrackPiece] = []
     switches: list[Switch] = []
@@ -277,6 +301,16 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
         fixed_tracks=tuple(fixed_tracks),
         actors=actors,
         switches=tuple(switches),
+        tunnel_endpoints=tuple(
+            TunnelEndpoint(
+                id=f"tunnel-{item.pair_id}-r{cell.row}-c{cell.col}",
+                cell=cell,
+                pair_id=item.pair_id,
+                entry_port=item.port,
+                exit_port=item.port,
+            )
+            for cell, item in tunnels
+        ),
         rail_inventory=RailInventory(
             total_budget=board.rail_budget,
             piece_counts=(

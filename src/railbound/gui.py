@@ -1861,6 +1861,7 @@ def _topology_summary(board: CompiledBoard) -> str:
         f"Pieces: {len(board.pieces)}",
         f"Internal connections: {len(board.internal_connections)}",
         f"Adjacent connections: {len(board.adjacency_connections)}",
+        f"Tunnel connections: {len(board.tunnel_connections)}",
         f"Connected components: {len(board.connected_components)}",
         f"Boundary exits: {len(board.boundary_exits)}",
         f"Unconnected ports: {len(board.unconnected_ports)}",
@@ -1868,8 +1869,8 @@ def _topology_summary(board: CompiledBoard) -> str:
     if board.pieces:
         lines.extend(("", "Pieces:"))
         for piece in board.pieces:
-            if piece.source == "fixed":
-                source = piece.id or "fixed"
+            if piece.source in {"fixed", "tunnel"}:
+                source = piece.id or piece.source
             else:
                 source = piece.piece_kind.value if piece.piece_kind is not None else "placement"
             orientation = "" if piece.orientation is None else f" {piece.orientation.value}"

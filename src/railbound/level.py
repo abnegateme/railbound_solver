@@ -192,7 +192,7 @@ class Gate(_FrozenModel):
 
 
 class TunnelEndpoint(_FrozenModel):
-    """One end of a paired tunnel with its local traversal ports."""
+    """One tunnel mouth; equal ports provide a bidirectional one-sided exit."""
 
     id: Identifier
     cell: CellCoord
@@ -200,12 +200,8 @@ class TunnelEndpoint(_FrozenModel):
     entry_port: Port
     exit_port: Port
 
-    @model_validator(mode="after")
-    def distinct_ports(self) -> Self:
-        """Reject a tunnel endpoint that has no local crossing direction."""
-        if self.entry_port == self.exit_port:
-            raise ValueError("a tunnel endpoint must use distinct entry and exit ports")
-        return self
+    # Equal ports describe a one-sided tunnel mouth. A wagon enters and exits
+    # through that side, with the paired mouth supplying the remote connection.
 
 
 class RailPieceCount(_FrozenModel):
@@ -352,6 +348,21 @@ class Level(_FrozenModel):
         buildable_cells = _cell_keys(self.buildable_cells)
         if fixed_track_cells & buildable_cells:
             raise ValueError("buildable_cells cannot contain a fixed track")
+        tunnel_cells = _cell_keys(endpoint.cell for endpoint in self.tunnel_endpoints)
+        if tunnel_cells & buildable_cells:
+            raise ValueError("buildable_cells cannot contain a tunnel endpoint")
+        occupied_tunnel_cells = tunnel_cells & _cell_keys(
+            (
+                *(track.cell for track in self.fixed_tracks),
+                *(switch.cell for switch in self.switches),
+                *(button.cell for button in self.buttons),
+                *(gate.cell for gate in self.gates),
+                *(actor.cell for actor in self.actors),
+            )
+        )
+        if occupied_tunnel_cells:
+            row, col = min(occupied_tunnel_cells)
+            raise ValueError(f"tunnel endpoint occupies another object at ({row}, {col})")
         if any(not track.fixed for track in self.fixed_tracks):
             raise ValueError("fixed_tracks must contain only fixed track pieces")
         self._validate_fixed_actor_and_arrival_tracks()

@@ -84,7 +84,10 @@ formalization converts it to the opposite cell-edge `entry_port`.
 The loader rejects duplicate entity IDs across tracks, actors, and devices;
 duplicate cells within a single layer; fixed tracks on buildable cells;
 out-of-bounds coordinates; unknown actor IDs in a win condition; and tunnel
-pair IDs that do not have exactly two endpoints in distinct cells. A switch
+pair IDs that do not have exactly two endpoints in distinct cells. Tunnel
+mouths occupy their cells and cannot overlap buildable cells, fixed tracks,
+actors, or other devices. Equal `entry_port` and `exit_port` describe a
+one-sided mouth that connects to the paired exit in both directions. A switch
 has one entry and two distinct outputs, and its initial output must be one of
 them. A switch may declare a button `channel`; it is otherwise fixed at its
 initial output. Buttons use the observed `toggle` activation behavior, and

@@ -344,10 +344,7 @@ def _cluster_parallel_lines(
             groups.append([(rho, weight)])
         else:
             groups[-1].append((rho, weight))
-    return tuple(
-        _LineCluster(rho=_weighted_mean(group), support=len(group))
-        for group in groups
-    )
+    return tuple(_LineCluster(rho=_weighted_mean(group), support=len(group)) for group in groups)
 
 
 def _weighted_mean(values: list[tuple[float, float]]) -> float:
@@ -368,13 +365,9 @@ def _perpendicular_pairs(families: list[_LineFamily]) -> list[tuple[_LineFamily,
     return pairs
 
 
-def _regular_sequences(
-    family: _LineFamily, hints: GridDetectionHints
-) -> list[_BoundarySequence]:
+def _regular_sequences(family: _LineFamily, hints: GridDetectionHints) -> list[_BoundarySequence]:
     """Return regular contiguous boundary runs, preferring larger observed grids."""
-    requested_counts = {
-        cells + 1 for cells in (hints.rows, hints.cols) if cells is not None
-    }
+    requested_counts = {cells + 1 for cells in (hints.rows, hints.cols) if cells is not None}
     if requested_counts:
         counts = sorted({len(family.clusters), *requested_counts})
     else:
@@ -449,10 +442,7 @@ def _candidate_from_sequences(
     residual_score = exp(-4.0 * residual_rms / residual_scale)
     line_count_score = min(1.0, (rows + cols) / 8.0)
     confidence = (
-        0.40 * support
-        + 0.30 * regularity
-        + 0.20 * residual_score
-        + 0.10 * line_count_score
+        0.40 * support + 0.30 * regularity + 0.20 * residual_score + 0.10 * line_count_score
     )
     return CalibrationCandidate(
         grid=grid,

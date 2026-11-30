@@ -15,7 +15,13 @@ The editor provides a resizable sketch-style grid and a primitive palette:
 - empty rails let two or three of the four directions be toggled on;
 - three-way junction rails expose their primary connection;
 - goal rails have an editable entry direction;
-- wagon rails have an editable travel direction and wagon number.
+- wagon rails have an editable travel direction and wagon number;
+- tunnel exits have a pair letter and a track side facing an adjacent rail.
+
+Two tunnel exits with the same letter connect their adjacent rails across the
+board. They occupy their own cells, and a wagon crosses the pair in one tick.
+The editor assigns the next matching letter automatically; the inspector can
+change the letter or track side. Solve requires exactly two exits per letter.
 
 Choose a primitive and left-click an empty cell to place it. Left-click an
 existing primitive to select and edit it in the inspector. Right-click removes

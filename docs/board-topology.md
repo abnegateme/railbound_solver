@@ -3,7 +3,8 @@
 M5 compiles a validated `Level` and a separate `RailPlacement` into a
 deterministic port graph. It does not move actors or mutate device state. The
 compiled board retains immutable switch, button, gate, and tunnel definitions
-for M7 simulation; their runtime behavior remains outside the static graph.
+for M7 simulation. Tunnel mouths and their remote edges also appear in the
+static graph.
 
 ## Compile a placement
 
@@ -84,7 +85,7 @@ immutable `Switch` definition supplies movement semantics.
 
 ## Compiled graph
 
-Every used cell edge is a `PortNode(cell, port)`. The compiler adds two
+Every used cell edge is a `PortNode(cell, port)`. The compiler adds three
 separate kinds of undirected `PortConnection`:
 
 - `internal` joins the two ports paired by one static non-switch rail inside
@@ -92,6 +93,9 @@ separate kinds of undirected `PortConnection`:
 - `adjacent` joins facing ports of rails in neighbouring cells only when both
   ports exist. A one-port fixed terminal can accept entry but has no internal
   transition.
+- `tunnel` joins paired tunnel mouth ports across the board. A one-sided mouth
+  uses the same port for entering and exiting; the simulator traverses the
+  remote link and exits the paired mouth within one movement tick.
 
 Consequently geometric neighbours are not automatically connected. A rail
 facing a neighbour with no matching port remains in `unconnected_ports`.
@@ -105,6 +109,6 @@ other rails join them outside that cell.
 
 `CompiledBoard.transition(port)` traverses a static rail within one cell and
 `CompiledBoard.adjacent(port)` traverses one validated cell boundary. Both
-return `None` when the requested edge does not exist. This separation gives a
-later simulator unambiguous movement stages. Switch traversal is intentionally
-resolved by the simulator from the board's switch definitions.
+return `None` when the requested edge does not exist. Tunnel edges appear in
+`CompiledBoard.tunnel_connections` and `connections_for(port)`. Switch and
+tunnel traversal are resolved by the simulator from their definitions.

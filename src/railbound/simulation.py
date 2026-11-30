@@ -618,8 +618,8 @@ def _has_entry_port(entry: PortNode, board: CompiledBoard) -> bool:
     if switch is not None:
         return entry.port in (switch.entry_port, *switch.output_ports)
     endpoint = _tunnel_at(entry.cell, board)
-    if endpoint is not None and entry.port == endpoint.entry_port:
-        return True
+    if endpoint is not None:
+        return entry.port == endpoint.entry_port
     piece = board.piece_at(entry.cell)
     return piece is not None and entry.port in piece.ports
 

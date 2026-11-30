@@ -15,6 +15,7 @@ from railbound.whiteboard import (
     ObstacleTile,
     PrimitiveKind,
     RailTile,
+    TunnelTile,
     WagonRailTile,
 )
 
@@ -47,6 +48,10 @@ def save_board_draft(board: BoardDraft, path: Path) -> None:
                 kind=PrimitiveKind.WAGON.value,
                 direction=item.direction.value,
                 number=item.number,
+            )
+        elif isinstance(item, TunnelTile):
+            record.update(
+                kind=PrimitiveKind.TUNNEL.value, pair_id=item.pair_id, port=item.port.value
             )
         items.append(record)
     document = {
@@ -118,6 +123,15 @@ def load_board_draft(path: Path) -> BoardDraft:
                     direction=_port(item.get("direction"), f"items[{index}].direction"),
                     number=_integer(item.get("number"), f"items[{index}].number"),
                 ),
+            )
+        elif kind == PrimitiveKind.TUNNEL.value:
+            _require_fields(item, {"cell", "kind", "pair_id", "port"}, index)
+            pair_id = item.get("pair_id")
+            if not isinstance(pair_id, str):
+                raise ValueError(f"items[{index}].pair_id must be a letter from A to Z")
+            board.place(
+                cell,
+                TunnelTile(pair_id=pair_id, port=_port(item.get("port"), f"items[{index}].port")),
             )
         else:
             raise ValueError(f"unknown primitive kind at items[{index}]: {kind!r}")

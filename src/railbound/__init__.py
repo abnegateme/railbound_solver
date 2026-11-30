@@ -154,7 +154,7 @@ from railbound.topology import (
     rail_piece_transitions,
     validate_placement,
 )
-from railbound.whiteboard import BoardDraft, ExcludedTile, formalize_board
+from railbound.whiteboard import BoardDraft, ExcludedTile, TunnelTile, formalize_board
 from railbound.whiteboard_io import (
     WHITEBOARD_RULESET_VERSION,
     WHITEBOARD_SCHEMA_VERSION,
@@ -246,6 +246,7 @@ __all__ = [
     "TopologyFeature",
     "TriggerFeature",
     "TunnelEndpoint",
+    "TunnelTile",
     "WinCondition",
     "UnmodeledFeature",
     "Actor",

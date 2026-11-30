@@ -63,6 +63,7 @@ from railbound.whiteboard import (
     ObstacleTile,
     PrimitiveKind,
     RailTile,
+    TunnelTile,
     WagonRailTile,
     formalize_board,
 )
@@ -488,6 +489,8 @@ class SketchBoard(QWidget):
                 self._paint_goal(painter, area, item)
             elif isinstance(item, WagonRailTile):
                 self._paint_wagon(painter, area, item)
+            elif isinstance(item, TunnelTile):
+                self._paint_tunnel(painter, area, item)
 
     def _paint_solution(self, painter: QPainter) -> None:
         if self._placement is None:
@@ -575,6 +578,22 @@ class SketchBoard(QWidget):
         painter.drawEllipse(center, radius * 0.46, radius * 0.46)
         painter.setBrush(_ACCENT)
         painter.drawEllipse(center, 2.5, 2.5)
+        painter.restore()
+
+    def _paint_tunnel(self, painter: QPainter, area: QRectF, tunnel: TunnelTile) -> None:
+        painter.save()
+        self._draw_rail_arm(painter, area, tunnel.port, _CHALK)
+        center = area.center()
+        radius = min(area.width(), area.height()) * 0.28
+        painter.setBrush(QColor("#1b332a"))
+        painter.setPen(QPen(_ACCENT, 2.4))
+        painter.drawEllipse(center, radius, radius)
+        font = QFont(painter.font())
+        font.setBold(True)
+        font.setPointSize(max(8, min(15, int(radius * 0.8))))
+        painter.setFont(font)
+        painter.setPen(_ACCENT)
+        painter.drawText(area, Qt.AlignmentFlag.AlignCenter, tunnel.pair_id)
         painter.restore()
 
     def _paint_wagon(self, painter: QPainter, area: QRectF, wagon: WagonRailTile) -> None:
@@ -920,6 +939,7 @@ class WhiteboardWindow(QMainWindow):
             (PrimitiveKind.RAIL.value, "═  Empty rail"),
             (PrimitiveKind.GOAL.value, "◎  Goal rail"),
             (PrimitiveKind.WAGON.value, "▣  Wagon rail"),
+            (PrimitiveKind.TUNNEL.value, "◉  Tunnel exit"),
             ("eraser", "×  Eraser"),
         )
         self._tool_ids: dict[int, PrimitiveKind | str] = {}
@@ -1017,6 +1037,22 @@ class WhiteboardWindow(QMainWindow):
         self._wagon_number.valueChanged.connect(self._wagon_changed)
         wagon_layout.addWidget(self._wagon_number)
         layout.addWidget(self._wagon_editor)
+
+        self._tunnel_editor = QWidget()
+        tunnel_layout = QVBoxLayout(self._tunnel_editor)
+        tunnel_layout.setContentsMargins(0, 3, 0, 0)
+        tunnel_layout.setSpacing(7)
+        tunnel_layout.addWidget(self._label("TUNNEL PAIR"))
+        self._tunnel_pair = QComboBox()
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            self._tunnel_pair.addItem(letter, letter)
+        self._tunnel_pair.currentIndexChanged.connect(self._tunnel_changed)
+        tunnel_layout.addWidget(self._tunnel_pair)
+        tunnel_layout.addWidget(self._label("TRACK SIDE"))
+        self._tunnel_port = self._direction_combo()
+        self._tunnel_port.currentIndexChanged.connect(self._tunnel_changed)
+        tunnel_layout.addWidget(self._tunnel_port)
+        layout.addWidget(self._tunnel_editor)
         layout.addStretch()
         return panel
 
@@ -1101,6 +1137,12 @@ class WhiteboardWindow(QMainWindow):
             item = GoalRailTile()
         elif self._active_tool is PrimitiveKind.WAGON:
             item = WagonRailTile()
+        elif self._active_tool is PrimitiveKind.TUNNEL:
+            pair_id = self._next_tunnel_pair()
+            if pair_id is None:
+                self.statusBar().showMessage("All tunnel letters already have two exits", 4000)
+                return
+            item = TunnelTile(pair_id=pair_id)
         else:
             return
         self._board.place(cell, item)
@@ -1134,6 +1176,7 @@ class WhiteboardWindow(QMainWindow):
             self._rail_editor.setVisible(isinstance(item, RailTile))
             self._goal_editor.setVisible(isinstance(item, GoalRailTile))
             self._wagon_editor.setVisible(isinstance(item, WagonRailTile))
+            self._tunnel_editor.setVisible(isinstance(item, TunnelTile))
             if self._selected_cell is None:
                 self._selection_label.setText("Nothing selected")
             else:
@@ -1161,6 +1204,12 @@ class WhiteboardWindow(QMainWindow):
                     self._wagon_direction.findData(item.direction.value)
                 )
                 self._wagon_number.setValue(item.number)
+            elif isinstance(item, TunnelTile):
+                self._inspector_note.setText(
+                    "Match two exits by letter. The track side faces the adjacent rail."
+                )
+                self._tunnel_pair.setCurrentIndex(self._tunnel_pair.findData(item.pair_id))
+                self._tunnel_port.setCurrentIndex(self._tunnel_port.findData(item.port.value))
             elif isinstance(item, ObstacleTile):
                 self._inspector_note.setText("Obstacle · this cell is blocked.")
             elif isinstance(item, ExcludedTile):
@@ -1239,6 +1288,35 @@ class WhiteboardWindow(QMainWindow):
                     number=self._wagon_number.value(),
                 )
             )
+
+    def _next_tunnel_pair(self) -> str | None:
+        counts = {letter: 0 for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+        for cell in self._board.occupied_cells:
+            item = self._board.item_at(cell)
+            if isinstance(item, TunnelTile):
+                counts[item.pair_id] += 1
+        return next((letter for letter, count in counts.items() if count == 1), None) or next(
+            (letter for letter, count in counts.items() if count == 0), None
+        )
+
+    def _tunnel_changed(self) -> None:
+        if self._updating_inspector or self._selected_cell is None:
+            return
+        if not isinstance(self._selected_item(), TunnelTile):
+            return
+        pair_id = str(self._tunnel_pair.currentData())
+        other_exits = sum(
+            isinstance(item := self._board.item_at(cell), TunnelTile) and item.pair_id == pair_id
+            for cell in self._board.occupied_cells
+            if cell != self._selected_cell
+        )
+        if other_exits >= 2:
+            self.statusBar().showMessage(f"Tunnel {pair_id} already has two exits", 4000)
+            self._update_inspector()
+            return
+        self._replace_selected(
+            TunnelTile(pair_id=pair_id, port=Port(str(self._tunnel_port.currentData())))
+        )
 
     def _replace_selected(self, item: BoardItem) -> None:
         if self._selected_cell is None:
