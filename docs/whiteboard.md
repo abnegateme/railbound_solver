@@ -19,14 +19,20 @@ The editor provides a resizable sketch-style grid and a primitive palette:
 - tunnel exits have a pair letter and a track side facing an adjacent rail.
 
 Two tunnel exits with the same letter connect their adjacent rails across the
-board. They occupy their own cells, and a wagon crosses the pair in one tick.
+board. A wagon first moves onto the entrance mouth. On the next tick it
+crosses the tunnel and appears beside the paired mouth; the transfer itself
+takes one tick.
 The editor assigns the next matching letter automatically; the inspector can
 change the letter or track side. Solve requires exactly two exits per letter.
 
 Choose a primitive and left-click an empty cell to place it. Left-click an
-existing primitive to select and edit it in the inspector. Right-click removes
-the primitive. Rows and columns may be changed immediately while the board is
-empty. Once primitives are introduced, the grid may only shrink as far as its
+existing primitive to select and edit it in the inspector. Hold the left mouse
+button and drag around a cell to rotate a rail, goal, wagon, or tunnel in 90°
+steps; this also works immediately after placing one. The rail's shape and
+primary connection rotate together, while wagon numbers and tunnel pair letters
+stay the same. Right-click removes the primitive. Rows and columns may be
+changed immediately while the board is empty. Once primitives are
+introduced, the grid may only shrink as far as its
 last occupied row and column, so resizing never discards level objects.
 
 The draft stores editable semantic primitives rather than pixels or recognition
@@ -38,7 +44,11 @@ empty grid, default rail budget, rail tool, and unsaved state.
 **Solve** validates and formalizes the drawing, then constructs a connected
 placement allowed by the current rail inventory and simulator rules. The
 search runs in the background and can be stopped while retaining a solution
-already found.
+already found. The fast planner pauses after each batch of 50,000 explored
+route states. **Continue search** explores another equal batch without
+restarting; the pause shows the cumulative state count. **Stop search** also
+works while paused. Routes exceeding the available rail count are rejected
+before a complete network is assembled.
 An indeterminate activity bar reports elapsed time, explored search states,
 complete candidates, and the size of the partial graph currently being
 constructed; an exact percentage is not available without first performing

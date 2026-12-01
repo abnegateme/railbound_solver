@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from itertools import permutations
 from time import perf_counter
 from typing import Protocol
@@ -24,6 +25,7 @@ from railbound.simulation import (
 from railbound.solver.pruning import (
     ConnectivityPruner,
     ForcedPlacementPruner,
+    PlanningContinuation,
     PruningPredicate,
     arrivals_are_reachable,
     forced_placement_cells,
@@ -135,6 +137,7 @@ class SearchStats:
     transposition_hits: int = 0
     elapsed_seconds: float = 0.0
     partial_states_visited: int = 0
+    planning_states_visited: int = 0
 
     @property
     def generated_placements(self) -> int:
@@ -153,7 +156,11 @@ class SearchStats:
     @property
     def search_steps(self) -> int:
         """Return the broadest available count of explored search states."""
-        return max(self.partial_states_visited, self.placements_considered)
+        return max(
+            self.planning_states_visited,
+            self.partial_states_visited,
+            self.placements_considered,
+        )
 
 
 SolverStatistics = SearchStats
@@ -208,12 +215,17 @@ class SolverProgress:
     branches_pruned: int = 0
     open_cells: tuple[CellCoord, ...] = ()
     partial_states_visited: int = 0
+    planning_states_visited: int = 0
     target_rail_count: int | None = None
 
     @property
     def search_steps(self) -> int:
         """Return a monotonic count suitable for sampling search progress."""
-        return max(self.partial_states_visited, self.placements_considered)
+        return max(
+            self.planning_states_visited,
+            self.partial_states_visited,
+            self.placements_considered,
+        )
 
     @property
     def rail_layer(self) -> int:
@@ -299,6 +311,7 @@ class _SearchCounters:
     events_emitted: int = 0
     maximum_rails_considered: int = 0
     partial_states_visited: int = 0
+    planning_states_visited: int = 0
     connectivity_branches_pruned: int = 0
     connectivity_placements_pruned: int = 0
     forced_cells: int = 0
@@ -362,6 +375,7 @@ def solve(
     stop_requested: SolverStopPredicate | None = None,
     *,
     find_all: bool = False,
+    continue_planning: Callable[[], bool] | None = None,
 ) -> SolverResult:
     """Find simulator-verified placements within ``limits``.
 
@@ -369,11 +383,23 @@ def solve(
     ``find_all=True`` continues through every canonical connected candidate
     produced by the constructive search or until ``stop_requested`` returns
     true. ``solution_observer`` receives every verified solution immediately.
-    Candidate construction order is stable.
+    Candidate construction order is stable. ``continue_planning`` is
+    called after each equal batch of route-state expansions; returning true
+    resumes the same search without replaying explored states.
     """
     active_limits = limits or SolverLimits()
     active_options = options or SolverOptions()
     started_at = perf_counter()
+
+    def resume_planning() -> bool:
+        nonlocal started_at
+        assert continue_planning is not None
+        paused_at = perf_counter()
+        try:
+            return continue_planning()
+        finally:
+            started_at += perf_counter() - paused_at
+
     natural_capacity = _placement_capacity(
         level,
         cells=tuple(sorted(searchable_buildable_cells(level), key=_cell_key)),
@@ -381,6 +407,10 @@ def solve(
     )
     placement_limit = active_limits.max_placements
     counters = _SearchCounters()
+
+    def record_planning_state(count: int) -> None:
+        counters.planning_states_visited = count
+
     solutions: list[SolverSolution] = []
     predicates = active_options.pruning_predicates
     connectivity_pruner = ConnectivityPruner()
@@ -394,6 +424,11 @@ def solve(
             counters=counters,
             progress_observer=progress_observer,
             stop_requested=stop_requested,
+            continuation=(
+                PlanningContinuation(resume_planning, on_state=record_planning_state)
+                if continue_planning is not None
+                else None
+            ),
         )
     elif (
         active_options.connectivity_pruning
@@ -567,6 +602,7 @@ def _statistics(counters: _SearchCounters, started_at: float) -> SearchStats:
         events_emitted=counters.events_emitted,
         maximum_rails_considered=counters.maximum_rails_considered,
         partial_states_visited=counters.partial_states_visited,
+        planning_states_visited=counters.planning_states_visited,
         connectivity_branches_pruned=counters.connectivity_branches_pruned,
         connectivity_placements_pruned=counters.connectivity_placements_pruned,
         forced_cells=counters.forced_cells,
@@ -595,6 +631,7 @@ def _notify_progress(
             placements_considered=counters.placements_considered,
             simulations=counters.simulations,
             partial_states_visited=counters.partial_states_visited,
+            planning_states_visited=counters.planning_states_visited,
             branches_pruned=counters.connectivity_branches_pruned,
             open_cells=open_cells,
             target_rail_count=target_rail_count,
@@ -701,6 +738,7 @@ def _iter_planned_then_constructive_candidates(
     counters: _SearchCounters,
     progress_observer: SolverProgressObserver | None,
     stop_requested: SolverStopPredicate | None = None,
+    continuation: PlanningContinuation | None = None,
 ) -> Iterator[RailPlacement]:
     """Try complete weighted route plans before the exhaustive fallback."""
     yield from _iter_planned_candidates(
@@ -708,6 +746,7 @@ def _iter_planned_then_constructive_candidates(
         max_rails=max_rails,
         counters=counters,
         stop_requested=stop_requested,
+        continuation=continuation,
     )
     if _should_stop(stop_requested):
         return
@@ -729,6 +768,7 @@ def _iter_planned_candidates(
     max_rails: int | None,
     counters: _SearchCounters,
     stop_requested: SolverStopPredicate | None,
+    continuation: PlanningContinuation | None,
 ) -> Iterator[RailPlacement]:
     """Assign rail pieces only after a full weighted terminal network exists."""
     kind_limits = _kind_limits(level)
@@ -756,6 +796,7 @@ def _iter_planned_candidates(
     seen_networks: set[tuple[tuple[int, int, str, str], ...]] = set()
     seen_placements: set[tuple[tuple[int, int, str, str, str], ...]] = set()
 
+    @lru_cache(maxsize=None)
     def compatible_options(
         cell: CellCoord,
         required_transitions: frozenset[tuple[Port, Port]],
@@ -793,6 +834,9 @@ def _iter_planned_candidates(
             actor_order,
             open_cells=buildable_cells,
             transition_compatible=transition_compatible,
+            continuation=continuation,
+            stop_requested=stop_requested,
+            rail_capacity=capacity,
         )
         for planned, arrival_steps in plans:
             if _should_stop(stop_requested):

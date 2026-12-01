@@ -95,6 +95,26 @@ type _TransitionCompatibility = Callable[
 
 _MAX_ROUTES_PER_ACTOR = 32
 _MAX_NETWORKS_PER_ACTOR_ORDER = 128
+PLANNING_STATES_PER_BATCH = 50_000
+
+
+@dataclass(slots=True)
+class PlanningContinuation:
+    """Pause after equal numbers of explored route states without restarting."""
+
+    wait_for_more: Callable[[], bool]
+    on_state: Callable[[int], None] | None = None
+    batch_size: int = PLANNING_STATES_PER_BATCH
+    states_visited: int = 0
+
+    def before_state(self) -> bool:
+        if self.states_visited and self.states_visited % self.batch_size == 0:
+            if not self.wait_for_more():
+                return False
+        self.states_visited += 1
+        if self.on_state is not None:
+            self.on_state(self.states_visited)
+        return True
 
 
 def arrivals_are_reachable(
@@ -245,6 +265,9 @@ def iter_planned_route_transitions(
     *,
     open_cells: Iterable[CellCoord] | None = None,
     transition_compatible: _TransitionCompatibility | None = None,
+    continuation: PlanningContinuation | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+    rail_capacity: int | None = None,
 ) -> Iterator[
     tuple[
         tuple[tuple[CellCoord, Port, Port], ...],
@@ -294,7 +317,9 @@ def iter_planned_route_transitions(
         ]
     ]:
         nonlocal yielded_networks
-        if yielded_networks >= _MAX_NETWORKS_PER_ACTOR_ORDER:
+        if stop_requested is not None and stop_requested():
+            return
+        if continuation is None and yielded_networks >= _MAX_NETWORKS_PER_ACTOR_ORDER:
             return
         if actor_index == len(ordered_actor_ids):
             ordered_transitions = tuple(
@@ -343,11 +368,19 @@ def iter_planned_route_transitions(
             new_cell_cost=new_cell_cost,
             minimum_steps=minimum_steps,
             transition_compatible=transition_compatible,
+            continuation=continuation,
+            stop_requested=stop_requested,
+            rail_capacity=rail_capacity,
         ):
             if any(
                 _routes_collide(route, previous_route)
                 for previous_route in routes_by_actor.values()
             ):
+                continue
+            next_shared_cells = shared_cells | frozenset(
+                state[0] for state in route if state[0] in buildable
+            )
+            if rail_capacity is not None and len(next_shared_cells) > rail_capacity:
                 continue
             next_arrival_steps = dict(arrival_steps)
             next_arrival_steps[actor_id] = len(route) - 1
@@ -355,7 +388,7 @@ def iter_planned_route_transitions(
             next_routes_by_actor[actor_id] = route
             yield from plan_actor(
                 actor_index + 1,
-                shared_cells | frozenset(state[0] for state in route if state[0] in buildable),
+                next_shared_cells,
                 transitions | route_transitions,
                 next_arrival_steps,
                 next_routes_by_actor,
@@ -395,6 +428,9 @@ def _iter_weighted_routes(
     new_cell_cost: int,
     minimum_steps: int,
     transition_compatible: _TransitionCompatibility | None,
+    continuation: PlanningContinuation | None,
+    stop_requested: Callable[[], bool] | None,
+    rail_capacity: int | None,
 ) -> Iterator[
     tuple[
         tuple[tuple[CellCoord, Port], ...],
@@ -414,6 +450,7 @@ def _iter_weighted_routes(
             tuple[CellCoord, Port],
             tuple[tuple[CellCoord, Port], ...],
             frozenset[tuple[CellCoord, Port, Port]],
+            frozenset[CellCoord],
         ]
     ] = [
         (
@@ -425,11 +462,26 @@ def _iter_weighted_routes(
             start,
             (start,),
             frozenset(),
+            frozenset(),
         )
     ]
     yielded_routes = 0
     while queue:
-        distance, steps, _row, _col, _sequence, state, route, route_transitions = heappop(queue)
+        if stop_requested is not None and stop_requested():
+            return
+        if continuation is not None and not continuation.before_state():
+            return
+        (
+            distance,
+            steps,
+            _row,
+            _col,
+            _sequence,
+            state,
+            route,
+            route_transitions,
+            new_cells,
+        ) = heappop(queue)
         cell, entry_port = state
         if (
             steps > minimum_steps
@@ -438,11 +490,10 @@ def _iter_weighted_routes(
         ):
             yield route, route_transitions
             yielded_routes += 1
-            if yielded_routes >= _MAX_ROUTES_PER_ACTOR:
+            if continuation is None and yielded_routes >= _MAX_ROUTES_PER_ACTOR:
                 return
             continue
         visited_states = set(route)
-        visited_cells = {route_state[0] for route_state in route}
         for successor in _successors(level, state, index):
             successor_cell, successor_port = successor
             # A wagon occupies a separate dynamic layer above permanent track.
@@ -476,14 +527,23 @@ def _iter_weighted_routes(
                     cell, cell_transitions
                 ):
                     continue
-            added_cost = (
-                new_cell_cost
-                if successor_cell in buildable
+            is_new_cell = (
+                successor_cell in buildable
                 and successor_cell not in shared_cells
-                and successor_cell not in visited_cells
-                else 0
+                and successor_cell not in new_cells
             )
-            candidate = distance + step_cost + added_cost
+            if (
+                is_new_cell
+                and rail_capacity is not None
+                and len(shared_cells) + len(new_cells) >= rail_capacity
+            ):
+                continue
+            next_new_cells = (
+                new_cells | frozenset((successor_cell,)) if is_new_cell else new_cells
+            )
+            candidate = distance + step_cost
+            if is_new_cell:
+                candidate += new_cell_cost
             successor_steps = steps + 1
             heappush(
                 queue,
@@ -496,6 +556,7 @@ def _iter_weighted_routes(
                     successor,
                     (*route, successor),
                     next_route_transitions,
+                    next_new_cells,
                 ),
             )
 

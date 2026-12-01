@@ -95,7 +95,7 @@ separate kinds of undirected `PortConnection`:
   transition.
 - `tunnel` joins paired tunnel mouth ports across the board. A one-sided mouth
   uses the same port for entering and exiting; the simulator traverses the
-  remote link and exits the paired mouth within one movement tick.
+  remote link in one tick, after the actor has entered the mouth.
 
 Consequently geometric neighbours are not automatically connected. A rail
 facing a neighbour with no matching port remains in `unconnected_ports`.

@@ -170,6 +170,30 @@ _OPPOSITE_PORT = {
 }
 
 
+def rotate_board_item(item: BoardItem, quarter_turns: int) -> BoardItem:
+    """Rotate a directional primitive clockwise in quarter turns."""
+    turns = quarter_turns % len(_PORT_ORDER)
+    if turns == 0:
+        return item
+
+    def rotate_port(port: Port) -> Port:
+        return _PORT_ORDER[(_PORT_ORDER.index(port) + turns) % len(_PORT_ORDER)]
+
+    if isinstance(item, RailTile):
+        ports = frozenset(rotate_port(port) for port in item.ports)
+        return RailTile(
+            ports=tuple(port for port in _PORT_ORDER if port in ports),
+            connection=(rotate_port(item.connection[0]), rotate_port(item.connection[1])),
+        )
+    if isinstance(item, GoalRailTile):
+        return GoalRailTile(port=rotate_port(item.port))
+    if isinstance(item, WagonRailTile):
+        return WagonRailTile(direction=rotate_port(item.direction), number=item.number)
+    if isinstance(item, TunnelTile):
+        return TunnelTile(pair_id=item.pair_id, port=rotate_port(item.port))
+    return item
+
+
 def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level:
     """Compile an editable whiteboard drawing into a validated solver level."""
     ordered_items = sorted(board.items.items(), key=lambda entry: (entry[0].row, entry[0].col))

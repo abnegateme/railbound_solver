@@ -45,8 +45,9 @@ Every `step()` uses one immutable input state:
 2. A switch connects its perpendicular `entry_port` bidirectionally with the
    selected main-line output. Entry from the other main-line port merges
    one-way into the selected output; the reverse transition is unavailable.
-   A base placeable switch has no channel. A tunnel transfers an actor from
-   its entered endpoint to the paired endpoint's `exit_port` in the same tick.
+   A base placeable switch has no channel. A wagon first moves onto a
+   tunnel mouth. On the following tick it crosses to the rail beside the
+   paired mouth; that transfer takes one tick.
 3. If an intent cannot enter a track, is blocked by a closed gate, reaches an
    unconnected port, or exits the board, finish atomically with the first
    actor-ID-ordered failure.

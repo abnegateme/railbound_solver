@@ -131,8 +131,13 @@ unused rail can be removed to produce a smaller equivalent placement.
 The recursive connected-graph search is retained only as an explicit
 `SolverOptions(constructive_fallback=True)` diagnostic fallback; it is disabled
 by default so failure of the weighted planner cannot silently turn into a
-multi-million-state placement enumeration. The interactive session additionally
-uses forced buildable cells, optimistic
+multi-million-state placement enumeration. The whiteboard passes
+`continue_planning` to `solve()`: after every 50,000 route-state expansions
+the worker waits for **Continue search**, then resumes from the same route queue.
+The planner rejects a partial route as soon as its distinct rail cells exceed
+the budget. It counts the move onto a tunnel mouth separately from the next
+tick's transfer. Waiting time is excluded from reported search time.
+The interactive session additionally uses forced buildable cells, optimistic
 port-connectivity pruning, canonical rail rotations, deterministic heuristic
 ordering, and a per-placement runtime-state cache. These optimizations can
 only discard candidates that cannot succeed; every reported solution is still

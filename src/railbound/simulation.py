@@ -235,7 +235,7 @@ class _MoveIntent:
 
 @dataclass(frozen=True, slots=True)
 class _TunnelTransit:
-    """The paired endpoint traversal folded into one movement tick."""
+    """The transfer from an occupied tunnel mouth to its paired exit."""
 
     pair_id: str
     entry_endpoint: TunnelEndpoint
@@ -488,7 +488,7 @@ def _movement_intent(
     switch_outputs: dict[str, Port],
     gate_statuses: dict[str, GateStatus],
 ) -> _MoveIntent | SimulationFailure:
-    """Derive one snapshot-based move, including an immediate tunnel transfer."""
+    """Derive one snapshot-based move, including departure from a tunnel mouth."""
     entry_port = _OPPOSITE_PORT[Port(actor.direction)]
     starting_tunnel = _tunnel_at(actor.cell, board)
     if starting_tunnel is not None and entry_port == starting_tunnel.entry_port:
@@ -508,9 +508,7 @@ def _movement_intent(
     gate_failure = _gate_failure(target_entry, actor.actor_id, board, gate_statuses)
     if gate_failure is not None:
         return gate_failure
-    endpoint = _tunnel_at(target_entry.cell, board)
-    if endpoint is not None and target_entry.port == endpoint.entry_port:
-        return _through_tunnel(actor, endpoint, board, gate_statuses)
+    # Entering a tunnel mouth uses this tick; transit begins from it next tick.
     return _MoveIntent(
         actor_id=actor.actor_id,
         source_cell=actor.cell,
@@ -548,7 +546,7 @@ def _through_tunnel(
     board: CompiledBoard,
     gate_statuses: dict[str, GateStatus],
 ) -> _MoveIntent | SimulationFailure:
-    """Exit through a paired tunnel endpoint without consuming another tick."""
+    """Move from an occupied tunnel mouth through its paired endpoint."""
     exit_endpoint = _tunnel_peer(entry_endpoint, board)
     target_entry = _cross_boundary(
         exit_endpoint.cell,

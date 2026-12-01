@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from itertools import combinations
-from math import sin
+from math import atan2, floor, hypot, pi, sin
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -54,6 +54,7 @@ from railbound.solver import (
     searchable_buildable_cells,
     solve,
 )
+from railbound.solver.pruning import PLANNING_STATES_PER_BATCH
 from railbound.topology import RailPlacement, rail_piece_transitions
 from railbound.whiteboard import (
     BoardDraft,
@@ -66,6 +67,7 @@ from railbound.whiteboard import (
     TunnelTile,
     WagonRailTile,
     formalize_board,
+    rotate_board_item,
 )
 from railbound.whiteboard_io import load_board_draft, save_board_draft
 
@@ -227,6 +229,7 @@ class _SolverThread(QThread):
     """Own one constructive search and its cooperative stop state."""
 
     progress = Signal(object)
+    planning_limit_reached = Signal(int)
     result_ready = Signal(object)
     failed = Signal(str)
 
@@ -234,10 +237,17 @@ class _SolverThread(QThread):
         super().__init__(parent)
         self._level = level
         self._stop_requested = Event()
+        self._resume_requested = Event()
+        self._completed_batches = 0
 
     def request_stop(self) -> None:
         """Request cooperative termination and retain discoveries."""
         self._stop_requested.set()
+        self._resume_requested.set()
+
+    def continue_search(self) -> None:
+        """Resume the paused planner with one more equal-sized batch."""
+        self._resume_requested.set()
 
     def run(self) -> None:
         """Execute the search in this thread and publish immutable results."""
@@ -269,12 +279,24 @@ class _SolverThread(QThread):
             self.progress.emit(progress)
             last_preview_at = now
 
+        def wait_for_more() -> bool:
+            if self._stop_requested.is_set():
+                return False
+            self._resume_requested.clear()
+            if self._stop_requested.is_set():
+                return False
+            self._completed_batches += 1
+            self.planning_limit_reached.emit(self._completed_batches)
+            self._resume_requested.wait()
+            return not self._stop_requested.is_set()
+
         try:
             result = solve(
                 self._level,
                 SolverLimits(max_ticks=_INTERACTIVE_MAX_TICKS),
                 progress_observer=observe,
                 stop_requested=self._stop_requested.is_set,
+                continue_planning=wait_for_more,
             )
             self.result_ready.emit(result)
         except Exception as error:
@@ -287,6 +309,7 @@ class SketchBoard(QWidget):
     hovered_cell_changed = Signal(object)
     cell_clicked = Signal(object)
     cell_erase_requested = Signal(object)
+    item_rotated = Signal(object, object)
 
     def __init__(self, board: BoardDraft, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -296,6 +319,8 @@ class SketchBoard(QWidget):
         self._placement: RailPlacement | None = None
         self._locked = False
         self._grid_rect = QRectF()
+        self._rotation_origin: tuple[CellCoord, BoardItem, QPointF, float] | None = None
+        self._rotation_steps = 0
         self.setMouseTracking(True)
         self.setMinimumSize(480, 360)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -306,6 +331,7 @@ class SketchBoard(QWidget):
     def board_resized(self) -> None:
         """Refresh the geometry after the draft dimensions change."""
         self._hovered_cell = None
+        self._rotation_origin = None
         self.hovered_cell_changed.emit(None)
         self.update()
 
@@ -324,6 +350,8 @@ class SketchBoard(QWidget):
     def set_locked(self, locked: bool) -> None:
         """Block drawing gestures while search results are being viewed."""
         self._locked = locked
+        if locked:
+            self._rotation_origin = None
         if self._hovered_cell is not None:
             self._hovered_cell = None
             self.hovered_cell_changed.emit(None)
@@ -356,6 +384,8 @@ class SketchBoard(QWidget):
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._locked:
             return
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self._rotate_drag(event.position())
         cell = self._cell_at(event.position())
         if cell == self._hovered_cell:
             return
@@ -366,6 +396,7 @@ class SketchBoard(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self._locked:
             return
+        self._rotation_origin = None
         cell = self._cell_at(event.position())
         if cell is None:
             return
@@ -373,6 +404,59 @@ class SketchBoard(QWidget):
             self.cell_erase_requested.emit(cell)
         elif event.button() == Qt.MouseButton.LeftButton:
             self.cell_clicked.emit(cell)
+            item = self._board.item_at(cell)
+            if isinstance(item, (RailTile, GoalRailTile, WagonRailTile, TunnelTile)):
+                self._rotation_origin = (
+                    cell,
+                    item,
+                    event.position(),
+                    self._rotation_start_angle(cell, item, event.position()),
+                )
+                self._rotation_steps = 0
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._rotation_origin = None
+
+    def _rotation_start_angle(self, cell: CellCoord, item: BoardItem, point: QPointF) -> float:
+        area = self._cell_rect(cell)
+        center = area.center()
+        dx, dy = point.x() - center.x(), point.y() - center.y()
+        if hypot(dx, dy) >= min(area.width(), area.height()) * 0.12:
+            return atan2(dy, dx)
+        if isinstance(item, RailTile):
+            port = item.connection[0]
+        elif isinstance(item, WagonRailTile):
+            port = item.direction
+        elif isinstance(item, (GoalRailTile, TunnelTile)):
+            port = item.port
+        else:
+            return 0.0
+        return {
+            Port.EAST: 0.0,
+            Port.SOUTH: pi / 2,
+            Port.WEST: pi,
+            Port.NORTH: -pi / 2,
+        }[port]
+
+    def _rotate_drag(self, point: QPointF) -> None:
+        if self._rotation_origin is None:
+            return
+        cell, item, pressed_at, start_angle = self._rotation_origin
+        if (point - pressed_at).manhattanLength() < QApplication.startDragDistance():
+            return
+        area = self._cell_rect(cell)
+        center = area.center()
+        dx, dy = point.x() - center.x(), point.y() - center.y()
+        if hypot(dx, dy) < min(area.width(), area.height()) * 0.12:
+            return
+        angle = atan2(dy, dx)
+        delta = (angle - start_angle + pi) % (2 * pi) - pi
+        steps = floor((delta + pi / 4) / (pi / 2)) % 4
+        if steps == self._rotation_steps:
+            return
+        self._rotation_steps = steps
+        self.item_rotated.emit(cell, rotate_board_item(item, steps))
 
     def leaveEvent(self, event: QEvent) -> None:
         del event
@@ -763,7 +847,9 @@ class WhiteboardWindow(QMainWindow):
         self._solution_index = -1
         self._solving_level: Level | None = None
         self._solver_stop_pending = False
+        self._solver_paused = False
         self._search_started_at: float | None = None
+        self._search_paused_at: float | None = None
         self._last_solver_progress: SolverProgress | None = None
         self.setWindowTitle("Railbound Whiteboard")
         self.resize(1420, 860)
@@ -872,7 +958,7 @@ class WhiteboardWindow(QMainWindow):
         self._canvas = SketchBoard(self._board)
         canvas_layout.addWidget(self._canvas)
 
-        hint = QLabel("Left click to place or select  ·  Right click to erase")
+        hint = QLabel("Left: place/select  ·  Drag: rotate  ·  Right: erase")
         hint.setObjectName("hint")
         hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         hint.setParent(self._canvas)
@@ -898,6 +984,13 @@ class WhiteboardWindow(QMainWindow):
         self._search_progress.setFixedWidth(130)
         self._search_progress.hide()
         solution_controls.addWidget(self._search_progress)
+        self._continue_button = QPushButton("Continue search")
+        self._continue_button.setToolTip(
+            f"Explore another {PLANNING_STATES_PER_BATCH:,} route states"
+        )
+        self._continue_button.clicked.connect(self._continue_solver)
+        self._continue_button.hide()
+        solution_controls.addWidget(self._continue_button)
         self._stop_button = QPushButton("Stop search")
         self._stop_button.clicked.connect(self._stop_solver)
         solution_controls.addWidget(self._stop_button)
@@ -911,6 +1004,7 @@ class WhiteboardWindow(QMainWindow):
         self._canvas.hovered_cell_changed.connect(self._hover_changed)
         self._canvas.cell_clicked.connect(self._cell_clicked)
         self._canvas.cell_erase_requested.connect(self._erase_cell)
+        self._canvas.item_rotated.connect(self._item_rotated)
         self._update_solution_controls()
         return workspace
 
@@ -1153,6 +1247,12 @@ class WhiteboardWindow(QMainWindow):
         self._board.remove(cell)
         if self._selected_cell == cell:
             self._select_cell(None)
+        self._board_changed()
+
+    def _item_rotated(self, cell: CellCoord, item: BoardItem) -> None:
+        if self._board.item_at(cell) is None:
+            return
+        self._board.place(cell, item)
         self._board_changed()
 
     def _select_cell(self, cell: CellCoord | None) -> None:
@@ -1424,7 +1524,10 @@ class WhiteboardWindow(QMainWindow):
         self._solution_index = -1
         self._solving_level = level
         self._solver_stop_pending = False
+        self._solver_paused = False
+        self._continue_button.hide()
         self._search_started_at = monotonic()
+        self._search_paused_at = None
         self._last_solver_progress = None
         self._canvas.set_solution(None)
         self._set_editor_locked(True)
@@ -1435,6 +1538,7 @@ class WhiteboardWindow(QMainWindow):
 
         thread = _SolverThread(level, self)
         thread.progress.connect(self._solver_progressed)
+        thread.planning_limit_reached.connect(self._solver_limit_reached)
         thread.result_ready.connect(self._solver_completed)
         thread.failed.connect(self._solver_failed)
         thread.finished.connect(self._solver_thread_finished)
@@ -1481,10 +1585,42 @@ class WhiteboardWindow(QMainWindow):
             f"{progress.placements_considered:,} complete candidates{stage}"
         )
 
+    @Slot(int)
+    def _solver_limit_reached(self, completed_batches: int) -> None:
+        if self._solver_thread is None or self._solver_stop_pending:
+            return
+        self._solver_paused = True
+        self._search_paused_at = monotonic()
+        self._search_progress.hide()
+        self._continue_button.show()
+        self._update_solution_controls()
+        explored = completed_batches * PLANNING_STATES_PER_BATCH
+        self._solution_position.setText(f"Paused · {explored:,} route states")
+        self.statusBar().showMessage(
+            f"Planning paused after {explored:,} route states. "
+            f"Continue explores another {PLANNING_STATES_PER_BATCH:,}."
+        )
+
+    def _continue_solver(self) -> None:
+        if self._solver_thread is None or not self._solver_paused:
+            return
+        self._solver_paused = False
+        if self._search_started_at is not None and self._search_paused_at is not None:
+            self._search_started_at += monotonic() - self._search_paused_at
+        self._search_paused_at = None
+        self._continue_button.hide()
+        self._search_progress.show()
+        self._solution_position.setText("Continuing the search…")
+        self.statusBar().showMessage("Continuing the search…")
+        self._solver_thread.continue_search()
+
     @Slot(object)
     def _solver_completed(self, result: object) -> None:
         if not isinstance(result, SolverResult):
             return
+        self._solver_paused = False
+        self._search_paused_at = None
+        self._continue_button.hide()
         self._solver_result = result
         self._solver_solutions = list(result.solutions)
         if self._solver_solutions:
@@ -1510,7 +1646,7 @@ class WhiteboardWindow(QMainWindow):
                 f"{stats.search_steps:,} states explored."
             )
         elif result.status is SolverStatus.LIMIT_REACHED:
-            message = "The fast graph planner found no verified solution."
+            message = "Fast planner exhausted its routes without a verified solution."
         else:
             message = "No valid solution exists within the rail budget."
         self.statusBar().showMessage(message)
@@ -1520,6 +1656,9 @@ class WhiteboardWindow(QMainWindow):
 
     @Slot(str)
     def _solver_failed(self, message: str) -> None:
+        self._solver_paused = False
+        self._search_paused_at = None
+        self._continue_button.hide()
         self._solving_level = None
         self._show_error(f"Could not solve the drawing: {message}")
 
@@ -1527,7 +1666,10 @@ class WhiteboardWindow(QMainWindow):
     def _solver_thread_finished(self) -> None:
         self._solver_thread = None
         self._solver_stop_pending = False
+        self._solver_paused = False
+        self._continue_button.hide()
         self._search_started_at = None
+        self._search_paused_at = None
         self._last_solver_progress = None
         self._search_progress.hide()
         self._set_editor_locked(bool(self._solver_solutions))
@@ -1537,6 +1679,9 @@ class WhiteboardWindow(QMainWindow):
         if self._solver_thread is None:
             return
         self._solver_stop_pending = True
+        self._solver_paused = False
+        self._search_paused_at = None
+        self._continue_button.hide()
         self._solver_thread.request_stop()
         self._stop_button.setEnabled(False)
         progress = self._last_solver_progress
@@ -1575,6 +1720,11 @@ class WhiteboardWindow(QMainWindow):
         self._stop_button.setEnabled(
             self._solver_thread is not None and not self._solver_stop_pending
         )
+        self._continue_button.setEnabled(
+            self._solver_thread is not None
+            and self._solver_paused
+            and not self._solver_stop_pending
+        )
         self._edit_button.setEnabled(self._solver_thread is None and bool(count))
 
     def _set_editor_locked(self, locked: bool) -> None:
@@ -1594,6 +1744,8 @@ class WhiteboardWindow(QMainWindow):
         self._solver_result = None
         self._solver_solutions.clear()
         self._solution_index = -1
+        self._solver_paused = False
+        self._continue_button.hide()
         self._canvas.set_solution(None)
         self._set_editor_locked(False)
         self._solution_position.setText("No solutions yet")
