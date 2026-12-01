@@ -48,12 +48,14 @@ Every `step()` uses one immutable input state:
    A base placeable switch has no channel. A wagon first moves onto a
    tunnel mouth. On the following tick it crosses to the rail beside the
    paired mouth; that transfer takes one tick.
-3. If an intent cannot enter a track, is blocked by a closed gate, reaches an
-   unconnected port, or exits the board, finish atomically with the first
-   actor-ID-ordered failure.
-4. Detect simultaneous same-cell, head-on edge-swap, and shared-tunnel
-   collisions. Sharing a target cell is a collision even when its static
-   topology contains separate internal transitions. A collision is terminal
+3. A closed gate holds the actor on its current cell for this tick and emits
+   a `wait` event. If an intent cannot enter a track, reaches an unconnected
+   port, or exits the board, finish atomically with the first actor-ID-ordered
+   failure.
+4. Detect simultaneous same-cell, head-on edge-swap, shared-tunnel, and
+   collisions between moving and waiting actors. Sharing a target cell is a
+   collision even when its static topology contains separate internal
+   transitions. A collision is terminal
    and no button effects occur.
 5. Apply every accepted move together. Each actor entering a button emits a
    press event; press events are sorted by actor ID, then button ID.
@@ -63,7 +65,8 @@ Every `step()` uses one immutable input state:
 7. Mark matching arrival requirements as complete, then evaluate their
    optional relative order and emit success if all are met.
 
-A button cannot open a gate for the same tick. Buttons toggle; an unchannelled
+A button cannot open a gate for the same tick. A waiting actor can enter it
+on the next tick after the button opens it. Buttons toggle; an unchannelled
 switch stays at `initial_output`. Arrived actors no longer move or collide.
 Rails hold no persistent occupancy state: actors may reuse the same transition
 on later ticks, while simultaneous entry into one cell remains a collision.
@@ -81,9 +84,8 @@ at one. Failures are:
   port.
 - `dead_end`: its selected exit has no matching in-bounds neighbour port.
 - `boundary_exit`: its selected exit leaves the board.
-- `gate_closed`: its selected destination is blocked by a closed gate.
-- `collision`: simultaneous intents share a target cell, swap an edge, or
-  share a tunnel.
+- `collision`: simultaneous intents share a target cell, swap an edge, share
+  a tunnel, or enter a waiting actor's cell.
 - `arrival_order`: a newly completed arrival contradicts `arrival_order`.
 - `step_limit`: the configured replay bound was exhausted.
 

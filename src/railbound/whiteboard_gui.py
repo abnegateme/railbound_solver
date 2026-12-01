@@ -7,7 +7,7 @@ from math import atan2, floor, hypot, pi, sin
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import cast
+from typing import Literal, cast
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, QThread, Qt, Signal, Slot
 from PySide6.QtGui import (
@@ -54,12 +54,14 @@ from railbound.solver import (
     searchable_buildable_cells,
     solve,
 )
-from railbound.solver.pruning import PLANNING_STATES_PER_BATCH
+from railbound.solver.pruning import PLANNING_STATES_PER_BATCH, minimum_required_rails
 from railbound.topology import RailPlacement, rail_piece_transitions
 from railbound.whiteboard import (
     BoardDraft,
     BoardItem,
+    ButtonRailTile,
     ExcludedTile,
+    GateRailTile,
     GoalRailTile,
     ObstacleTile,
     PrimitiveKind,
@@ -405,7 +407,10 @@ class SketchBoard(QWidget):
         elif event.button() == Qt.MouseButton.LeftButton:
             self.cell_clicked.emit(cell)
             item = self._board.item_at(cell)
-            if isinstance(item, (RailTile, GoalRailTile, WagonRailTile, TunnelTile)):
+            if isinstance(
+                item,
+                (RailTile, ButtonRailTile, GateRailTile, GoalRailTile, WagonRailTile, TunnelTile),
+            ):
                 self._rotation_origin = (
                     cell,
                     item,
@@ -424,8 +429,10 @@ class SketchBoard(QWidget):
         dx, dy = point.x() - center.x(), point.y() - center.y()
         if hypot(dx, dy) >= min(area.width(), area.height()) * 0.12:
             return atan2(dy, dx)
-        if isinstance(item, RailTile):
+        if isinstance(item, (RailTile, ButtonRailTile)):
             port = item.connection[0]
+        elif isinstance(item, GateRailTile):
+            port = item.ports[0]
         elif isinstance(item, WagonRailTile):
             port = item.direction
         elif isinstance(item, (GoalRailTile, TunnelTile)):
@@ -569,6 +576,8 @@ class SketchBoard(QWidget):
                 self._paint_excluded(painter, area)
             elif isinstance(item, RailTile):
                 self._paint_rail(painter, area, item)
+            elif isinstance(item, (ButtonRailTile, GateRailTile)):
+                self._paint_device(painter, area, item)
             elif isinstance(item, GoalRailTile):
                 self._paint_goal(painter, area, item)
             elif isinstance(item, WagonRailTile):
@@ -649,6 +658,41 @@ class SketchBoard(QWidget):
         painter.setBrush(QColor("#1b332a"))
         painter.setPen(QPen(_ACCENT if len(rail.ports) >= 3 else _CHALK, 2.0))
         painter.drawEllipse(center, 4.0, 4.0)
+        painter.restore()
+
+    def _paint_device(
+        self, painter: QPainter, area: QRectF, item: ButtonRailTile | GateRailTile
+    ) -> None:
+        painter.save()
+        active_ports = (
+            frozenset(item.connection)
+            if isinstance(item, ButtonRailTile)
+            else frozenset(item.ports)
+        )
+        for port in item.ports:
+            color = QColor(_CHALK if port in active_ports else _CHALK_MUTED)
+            self._draw_rail_arm(painter, area, port, color)
+        center = area.center()
+        if isinstance(item, ButtonRailTile):
+            color = QColor(_ACCENT)
+        else:
+            color = QColor("#e27870" if item.initial_state == "closed" else "#78c7f2")
+        radius = min(area.width(), area.height()) * 0.23
+        painter.setBrush(QColor("#1b332a"))
+        painter.setPen(QPen(color, 2.4))
+        painter.drawEllipse(center, radius, radius)
+        font = QFont(painter.font())
+        font.setBold(True)
+        font.setPointSize(max(7, min(12, int(radius * 0.8))))
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(area, Qt.AlignmentFlag.AlignCenter, item.channel)
+        if isinstance(item, GateRailTile) and item.initial_state == "closed":
+            painter.setPen(QPen(color, 3.0))
+            painter.drawLine(
+                QPointF(center.x() - radius * 0.65, center.y() + radius * 0.7),
+                QPointF(center.x() + radius * 0.65, center.y() + radius * 0.7),
+            )
         painter.restore()
 
     def _paint_goal(self, painter: QPainter, area: QRectF, goal: GoalRailTile) -> None:
@@ -1031,6 +1075,8 @@ class WhiteboardWindow(QMainWindow):
             (PrimitiveKind.OBSTACLE.value, "▰  Obstacle"),
             (PrimitiveKind.EXCLUDED.value, "⊘  Exclude from search"),
             (PrimitiveKind.RAIL.value, "═  Empty rail"),
+            (PrimitiveKind.BUTTON.value, "●  Button rail"),
+            (PrimitiveKind.GATE.value, "▥  Gate rail"),
             (PrimitiveKind.GOAL.value, "◎  Goal rail"),
             (PrimitiveKind.WAGON.value, "▣  Wagon rail"),
             (PrimitiveKind.TUNNEL.value, "◉  Tunnel exit"),
@@ -1106,6 +1152,33 @@ class WhiteboardWindow(QMainWindow):
         self._rail_connection.currentIndexChanged.connect(self._rail_connection_changed)
         rail_layout.addWidget(self._rail_connection)
         layout.addWidget(self._rail_editor)
+
+        self._device_editor = QWidget()
+        device_layout = QVBoxLayout(self._device_editor)
+        device_layout.setContentsMargins(0, 3, 0, 0)
+        device_layout.setSpacing(7)
+        self._device_tracks_label = self._label("TRACK SIDES")
+        device_layout.addWidget(self._device_tracks_label)
+        self._device_first_port = self._direction_combo()
+        self._device_second_port = self._direction_combo()
+        self._device_first_port.currentIndexChanged.connect(self._device_changed)
+        self._device_second_port.currentIndexChanged.connect(self._device_changed)
+        device_layout.addWidget(self._device_first_port)
+        device_layout.addWidget(self._device_second_port)
+        device_layout.addWidget(self._label("CHANNEL"))
+        self._device_channel = QComboBox()
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            self._device_channel.addItem(letter, letter)
+        self._device_channel.currentIndexChanged.connect(self._device_changed)
+        device_layout.addWidget(self._device_channel)
+        self._gate_state_label = self._label("INITIAL GATE STATE")
+        device_layout.addWidget(self._gate_state_label)
+        self._gate_initial_state = QComboBox()
+        self._gate_initial_state.addItem("Closed", "closed")
+        self._gate_initial_state.addItem("Open", "open")
+        self._gate_initial_state.currentIndexChanged.connect(self._device_changed)
+        device_layout.addWidget(self._gate_initial_state)
+        layout.addWidget(self._device_editor)
 
         self._goal_editor = QWidget()
         goal_layout = QVBoxLayout(self._goal_editor)
@@ -1227,6 +1300,10 @@ class WhiteboardWindow(QMainWindow):
             item = ExcludedTile()
         elif self._active_tool is PrimitiveKind.RAIL:
             item = RailTile()
+        elif self._active_tool is PrimitiveKind.BUTTON:
+            item = ButtonRailTile()
+        elif self._active_tool is PrimitiveKind.GATE:
+            item = GateRailTile()
         elif self._active_tool is PrimitiveKind.GOAL:
             item = GoalRailTile()
         elif self._active_tool is PrimitiveKind.WAGON:
@@ -1273,7 +1350,13 @@ class WhiteboardWindow(QMainWindow):
                 if self._selected_cell is not None
                 else None
             )
-            self._rail_editor.setVisible(isinstance(item, RailTile))
+            self._rail_editor.setVisible(isinstance(item, (RailTile, ButtonRailTile)))
+            self._device_editor.setVisible(isinstance(item, (ButtonRailTile, GateRailTile)))
+            self._device_tracks_label.setVisible(isinstance(item, GateRailTile))
+            self._device_first_port.setVisible(isinstance(item, GateRailTile))
+            self._device_second_port.setVisible(isinstance(item, GateRailTile))
+            self._gate_state_label.setVisible(isinstance(item, GateRailTile))
+            self._gate_initial_state.setVisible(isinstance(item, GateRailTile))
             self._goal_editor.setVisible(isinstance(item, GoalRailTile))
             self._wagon_editor.setVisible(isinstance(item, WagonRailTile))
             self._tunnel_editor.setVisible(isinstance(item, TunnelTile))
@@ -1284,13 +1367,34 @@ class WhiteboardWindow(QMainWindow):
                     f"Row {self._selected_cell.row + 1}, column {self._selected_cell.col + 1}"
                 )
 
-            if isinstance(item, RailTile):
+            if isinstance(item, (RailTile, ButtonRailTile)):
                 self._inspector_note.setText(
-                    "Enable two or three exits. A junction retains its primary route."
+                    "Enable two or three exits and select the junction route. "
+                    "The button activates when a wagon enters it."
+                    if isinstance(item, ButtonRailTile)
+                    else "Enable two or three exits. A junction retains its primary route."
                 )
                 for port, button in self._port_buttons.items():
                     button.setChecked(port in item.ports)
                 self._refresh_connection_options(item.ports, item.connection)
+                if isinstance(item, ButtonRailTile):
+                    self._device_channel.setCurrentIndex(
+                        self._device_channel.findData(item.channel)
+                    )
+            elif isinstance(item, GateRailTile):
+                self._inspector_note.setText(
+                    "A closed gate holds wagons on the previous rail until opened."
+                )
+                self._device_first_port.setCurrentIndex(
+                    self._device_first_port.findData(item.ports[0].value)
+                )
+                self._device_second_port.setCurrentIndex(
+                    self._device_second_port.findData(item.ports[1].value)
+                )
+                self._device_channel.setCurrentIndex(self._device_channel.findData(item.channel))
+                self._gate_initial_state.setCurrentIndex(
+                    self._gate_initial_state.findData(item.initial_state)
+                )
             elif isinstance(item, GoalRailTile):
                 self._inspector_note.setText(
                     "The arrow names the side from which the goal is entered."
@@ -1330,7 +1434,7 @@ class WhiteboardWindow(QMainWindow):
         if self._updating_inspector:
             return
         item = self._selected_item()
-        if not isinstance(item, RailTile):
+        if not isinstance(item, (RailTile, ButtonRailTile)):
             return
         selected = [port for port in _PORT_ORDER if self._port_buttons[port].isChecked()]
         if len(selected) > 3 or len(selected) < 2:
@@ -1341,7 +1445,12 @@ class WhiteboardWindow(QMainWindow):
             tuple(selected), connection
         ):
             connection = self._default_connection(tuple(selected))
-        self._replace_selected(RailTile(tuple(selected), connection))
+        if isinstance(item, ButtonRailTile):
+            self._replace_selected(
+                ButtonRailTile(ports=tuple(selected), connection=connection, channel=item.channel)
+            )
+        else:
+            self._replace_selected(RailTile(tuple(selected), connection))
 
     def _refresh_connection_options(
         self, ports: tuple[Port, ...], connection: tuple[Port, Port]
@@ -1367,10 +1476,43 @@ class WhiteboardWindow(QMainWindow):
         if self._updating_inspector or self._rail_connection.currentData() is None:
             return
         item = self._selected_item()
-        if not isinstance(item, RailTile):
+        if not isinstance(item, (RailTile, ButtonRailTile)):
             return
         first, second = str(self._rail_connection.currentData()).split(":")
-        self._replace_selected(RailTile(item.ports, (Port(first), Port(second))))
+        connection = (Port(first), Port(second))
+        if isinstance(item, ButtonRailTile):
+            self._replace_selected(
+                ButtonRailTile(ports=item.ports, connection=connection, channel=item.channel)
+            )
+        else:
+            self._replace_selected(RailTile(item.ports, connection))
+
+    def _device_changed(self) -> None:
+        if self._updating_inspector:
+            return
+        item = self._selected_item()
+        if isinstance(item, ButtonRailTile):
+            self._replace_selected(
+                ButtonRailTile(
+                    ports=item.ports,
+                    connection=item.connection,
+                    channel=str(self._device_channel.currentData()),
+                )
+            )
+            return
+        if not isinstance(item, GateRailTile):
+            return
+        first = Port(str(self._device_first_port.currentData()))
+        second = Port(str(self._device_second_port.currentData()))
+        if first == second:
+            self._update_inspector()
+            return
+        ports = (first, second)
+        channel = str(self._device_channel.currentData())
+        initial_state = cast(Literal["open", "closed"], str(self._gate_initial_state.currentData()))
+        self._replace_selected(
+            GateRailTile(ports=ports, channel=channel, initial_state=initial_state)
+        )
 
     def _goal_changed(self) -> None:
         if self._updating_inspector:
@@ -1518,6 +1660,13 @@ class WhiteboardWindow(QMainWindow):
             level = formalize_board(self._board)
         except ValueError as error:
             self._show_error(f"The drawing cannot be solved yet: {error}")
+            return
+        minimum_rails = minimum_required_rails(level)
+        if minimum_rails > self._board.rail_budget:
+            self._show_error(
+                f"This drawing needs at least {minimum_rails} available rails; "
+                f"the current budget is {self._board.rail_budget}."
+            )
             return
         self._solver_result = None
         self._solver_solutions.clear()

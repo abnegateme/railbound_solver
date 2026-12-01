@@ -5,12 +5,16 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Literal
 
 from railbound.geometry import CellCoord
 from railbound.level import (
     Actor,
     ArrivalRequirement,
+    Button,
+    ButtonActivation,
     Direction,
+    Gate,
     Level,
     Port,
     RailInventory,
@@ -30,6 +34,8 @@ class PrimitiveKind(StrEnum):
     OBSTACLE = "obstacle"
     EXCLUDED = "excluded"
     RAIL = "rail"
+    BUTTON = "button"
+    GATE = "gate"
     GOAL = "goal"
     WAGON = "wagon"
     TUNNEL = "tunnel"
@@ -63,6 +69,43 @@ class RailTile:
             raise ValueError("the active connection must use rail ports")
 
 
+def _validate_device_rail(ports: tuple[Port, Port], channel: str) -> None:
+    if len(ports) != 2 or ports[0] == ports[1]:
+        raise ValueError("a device rail must have two distinct ports")
+    if len(channel) != 1 or not "A" <= channel <= "Z":
+        raise ValueError("a device channel must have one letter from A to Z")
+
+
+@dataclass(frozen=True, slots=True)
+class ButtonRailTile:
+    """A two- or three-port rail that toggles devices when entered."""
+
+    ports: tuple[Port, ...] = (Port.WEST, Port.EAST)
+    connection: tuple[Port, Port] = (Port.WEST, Port.EAST)
+    channel: str = "A"
+
+    def __post_init__(self) -> None:
+        if len(self.ports) not in (2, 3):
+            raise ValueError("a button rail must have two or three ports")
+        RailTile(ports=self.ports, connection=self.connection)
+        if len(self.channel) != 1 or not "A" <= self.channel <= "Z":
+            raise ValueError("a device channel must have one letter from A to Z")
+
+
+@dataclass(frozen=True, slots=True)
+class GateRailTile:
+    """A two-port rail blocked while its gate is closed."""
+
+    ports: tuple[Port, Port] = (Port.WEST, Port.EAST)
+    channel: str = "A"
+    initial_state: Literal["open", "closed"] = "closed"
+
+    def __post_init__(self) -> None:
+        _validate_device_rail(self.ports, self.channel)
+        if self.initial_state not in ("open", "closed"):
+            raise ValueError("a gate must initially be open or closed")
+
+
 @dataclass(frozen=True, slots=True)
 class GoalRailTile:
     """A terminal rail entered through one side of the cell."""
@@ -94,7 +137,16 @@ class TunnelTile:
             raise ValueError("a tunnel pair must have one letter from A to Z")
 
 
-type BoardItem = ExcludedTile | ObstacleTile | RailTile | GoalRailTile | WagonRailTile | TunnelTile
+type BoardItem = (
+    ExcludedTile
+    | ObstacleTile
+    | RailTile
+    | ButtonRailTile
+    | GateRailTile
+    | GoalRailTile
+    | WagonRailTile
+    | TunnelTile
+)
 
 
 @dataclass(slots=True)
@@ -185,6 +237,19 @@ def rotate_board_item(item: BoardItem, quarter_turns: int) -> BoardItem:
             ports=tuple(port for port in _PORT_ORDER if port in ports),
             connection=(rotate_port(item.connection[0]), rotate_port(item.connection[1])),
         )
+    if isinstance(item, ButtonRailTile):
+        ports = frozenset(rotate_port(port) for port in item.ports)
+        return ButtonRailTile(
+            ports=tuple(port for port in _PORT_ORDER if port in ports),
+            connection=(rotate_port(item.connection[0]), rotate_port(item.connection[1])),
+            channel=item.channel,
+        )
+    if isinstance(item, GateRailTile):
+        return GateRailTile(
+            ports=(rotate_port(item.ports[0]), rotate_port(item.ports[1])),
+            channel=item.channel,
+            initial_state=item.initial_state,
+        )
     if isinstance(item, GoalRailTile):
         return GoalRailTile(port=rotate_port(item.port))
     if isinstance(item, WagonRailTile):
@@ -226,6 +291,8 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
 
     fixed_tracks: list[TrackPiece] = []
     switches: list[Switch] = []
+    buttons: list[Button] = []
+    gates: list[Gate] = []
     terrain: list[TerrainCell] = []
     occupied = set(board.occupied_cells)
     for cell, items in ordered_items:
@@ -237,7 +304,7 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
             terrain.append(TerrainCell(cell=cell, kind="obstacle"))
         elif isinstance(item, ExcludedTile):
             terrain.append(TerrainCell(cell=cell, kind="solver-excluded"))
-        elif isinstance(item, RailTile):
+        elif isinstance(item, (RailTile, ButtonRailTile)):
             if len(item.ports) == 3:
                 branch = _switch_branch(item.ports)
                 outputs = tuple(
@@ -274,6 +341,34 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
                         transitions=tuple(transitions),
                     )
                 )
+            if isinstance(item, ButtonRailTile):
+                buttons.append(
+                    Button(
+                        id=f"button-{cell_id}",
+                        cell=cell,
+                        channel=item.channel,
+                        activation_behavior=ButtonActivation.TOGGLE,
+                    )
+                )
+        elif isinstance(item, GateRailTile):
+            fixed_tracks.append(
+                TrackPiece(
+                    id=f"device-track-{cell_id}",
+                    cell=cell,
+                    ports=item.ports,
+                    transitions=(
+                        TrackTransition(entry_port=item.ports[0], exit_port=item.ports[1]),
+                    ),
+                )
+            )
+            gates.append(
+                Gate(
+                    id=f"gate-{cell_id}",
+                    cell=cell,
+                    channel=item.channel,
+                    initial_state=item.initial_state,
+                )
+            )
         elif isinstance(item, WagonRailTile):
             direction = Port(item.direction.value)
             fixed_tracks.append(
@@ -325,6 +420,8 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
         fixed_tracks=tuple(fixed_tracks),
         actors=actors,
         switches=tuple(switches),
+        buttons=tuple(buttons),
+        gates=tuple(gates),
         tunnel_endpoints=tuple(
             TunnelEndpoint(
                 id=f"tunnel-{item.pair_id}-r{cell.row}-c{cell.col}",

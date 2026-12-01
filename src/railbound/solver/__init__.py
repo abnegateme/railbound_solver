@@ -845,9 +845,9 @@ def _iter_planned_candidates(
             ordered_steps = tuple(
                 steps_by_actor[actor_id] for actor_id in level.win_condition.arrival_order
             )
-            # Two actors entering the shared goal on one tick collide before
-            # arrival processing, so estimated arrival lengths must be strict.
-            if any(
+            # Static route lengths predict arrival order only when devices
+            # cannot hold an actor or change its path. Replay checks timing.
+            if not (level.buttons or level.gates) and any(
                 earlier >= later
                 for earlier, later in zip(ordered_steps, ordered_steps[1:], strict=False)
             ):

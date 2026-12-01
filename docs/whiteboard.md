@@ -13,6 +13,9 @@ The editor provides a resizable sketch-style grid and a primitive palette:
 - obstacles mark blocked cells;
 - excluded cells remain visually empty but are removed from placement search;
 - empty rails let two or three of the four directions be toggled on;
+- button rails have two or three directions and toggle every gate on their
+  lettered channel when a wagon enters;
+- gate rails have two track sides, a channel, and an editable initial open or closed state;
 - three-way junction rails expose their primary connection;
 - goal rails have an editable entry direction;
 - wagon rails have an editable travel direction and wagon number;
@@ -25,10 +28,16 @@ takes one tick.
 The editor assigns the next matching letter automatically; the inspector can
 change the letter or track side. Solve requires exactly two exits per letter.
 
+A closed gate holds a wagon on the previous rail. A button pressed during a tick
+changes gate states for the next tick. The inspector lets you set two or
+three directions and the active junction connection for a button rail. Gates
+have two track sides. Both devices use a channel from A to Z. At least one gate
+must share every button channel before solving.
+
 Choose a primitive and left-click an empty cell to place it. Left-click an
 existing primitive to select and edit it in the inspector. Hold the left mouse
-button and drag around a cell to rotate a rail, goal, wagon, or tunnel in 90°
-steps; this also works immediately after placing one. The rail's shape and
+button and drag around a cell to rotate a rail, button, gate, goal, wagon,
+or tunnel in 90° steps; this also works immediately after placing one. The rail's shape and
 primary connection rotate together, while wagon numbers and tunnel pair letters
 stay the same. Right-click removes the primitive. Rows and columns may be
 changed immediately while the board is empty. Once primitives are
@@ -48,7 +57,8 @@ already found. The fast planner pauses after each batch of 50,000 explored
 route states. **Continue search** explores another equal batch without
 restarting; the pause shows the cumulative state count. **Stop search** also
 works while paused. Routes exceeding the available rail count are rejected
-before a complete network is assembled.
+before a complete network is assembled. If even the lower bound exceeds the
+budget, the editor reports the minimum before starting search.
 An indeterminate activity bar reports elapsed time, explored search states,
 complete candidates, and the size of the partial graph currently being
 constructed; an exact percentage is not available without first performing
@@ -101,12 +111,13 @@ switch only when a routed third edge is present.
 The wagon-number order is planned first and supplies an additional per-step
 weight: wagon 1 is biased toward the shortest arrival, and every later wagon is
 routed with a greater estimated travel length while still preferring the
-already built shared network. Strictly greater lengths are intentional: two
-wagons entering the goal on one tick collide before arrival can be credited.
-The graph planner also compares routes tick by tick and rejects both same-cell
-occupancy and head-on edge swaps before expanding rail-piece variants.
-Exact arrival timing and any map-controlled delay remain subject to simulator
-replay.
+already built shared network. For levels without buttons or gates, strictly
+greater arrival lengths prevent two wagons from entering the goal on one tick.
+The graph planner also compares these static routes tick
+by tick and rejects same-cell occupancy, head-on edge swaps, and incorrect
+arrival order before expanding rail-piece variants. With dynamic devices,
+replay decides collisions and arrival timing after gate delays and button
+presses are applied.
 
 The former recursive connected-placement search is available only through the
 explicit `constructive_fallback` solver option. The whiteboard leaves it off,

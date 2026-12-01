@@ -98,7 +98,7 @@ The reverse transition from the selected port to the other main-line port is
 not available.
 
 At runtime, entering a button toggles every same-channel gate and switch after
-the tick's movements resolve. A closed gate blocks entry to its cell. Entering
+the tick's movements resolve. A closed gate holds a wagon on the preceding rail until it opens. Entering
 a tunnel endpoint through its `entry_port` transfers the actor through its
 pair and out of the paired endpoint's `exit_port` in that same tick. Full
 precedence and event-trace semantics are documented in

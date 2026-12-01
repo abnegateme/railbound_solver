@@ -112,13 +112,13 @@ only merges toward the selected output. This is the same rule used at runtime.
 Movement edges also carry an arrival-priority weight derived from
 `arrival_order`: earlier wagons pay a larger per-step cost and therefore prefer
 shorter paths, while later wagons are biased toward reusing the common network.
-Each later wagon is routed with a strictly greater estimated travel length;
-two wagons entering the shared goal on the same tick would first trigger the
-same-cell collision rule. Pairwise route timing also rejects same-cell occupancy
-and head-on edge swaps before rail-piece assignment. The simulator remains
-authoritative for actual timing and map-controlled delays. Before routing, cells must be reachable from a
-required wagon and able to reach that wagon's oriented goal. A second,
-node-weighted Steiner bound asks
+Without buttons or gates, each later wagon must have a greater estimated
+travel length, and pairwise route timing rejects same-cell occupancy and
+head-on edge swaps before rail-piece assignment. With dynamic devices, these
+checks are deferred to replay because gate delays can change the timing. The
+simulator decides actual collisions and arrival order. Before routing, cells
+must be reachable from a required wagon and able to reach that wagon's
+oriented goal. A second, node-weighted Steiner bound asks
 whether a connected graph containing the candidate cell, every wagon start,
 and the shared goal can still fit the available rail budget. Cells failing
 either test are never presented to the route planner. Unassigned cells and

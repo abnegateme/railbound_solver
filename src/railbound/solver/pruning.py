@@ -301,6 +301,7 @@ def iter_planned_route_transitions(
     priority_rank = {actor_id: rank for rank, actor_id in enumerate(priority_order)}
     new_cell_cost = len(requirements) + 1
     ordered_actor_ids = tuple(actor_order)
+    static_timing = not (level.buttons or level.gates)
     yielded_networks = 0
     seen_networks: set[tuple[tuple[int, int, str, str], ...]] = set()
 
@@ -353,7 +354,7 @@ def iter_planned_route_transitions(
         step_cost = max(1, len(priority_order) - priority_rank.get(actor_id, len(priority_order)))
         actor_rank = priority_rank.get(actor_id)
         minimum_steps = -1
-        if actor_rank is not None and actor_rank > 0:
+        if static_timing and actor_rank is not None and actor_rank > 0:
             previous_actor_id = priority_order[actor_rank - 1]
             minimum_steps = arrival_steps.get(previous_actor_id, -1)
         for route, route_transitions in _iter_weighted_routes(
@@ -372,7 +373,7 @@ def iter_planned_route_transitions(
             stop_requested=stop_requested,
             rail_capacity=rail_capacity,
         ):
-            if any(
+            if static_timing and any(
                 _routes_collide(route, previous_route)
                 for previous_route in routes_by_actor.values()
             ):
@@ -538,9 +539,7 @@ def _iter_weighted_routes(
                 and len(shared_cells) + len(new_cells) >= rail_capacity
             ):
                 continue
-            next_new_cells = (
-                new_cells | frozenset((successor_cell,)) if is_new_cell else new_cells
-            )
+            next_new_cells = new_cells | frozenset((successor_cell,)) if is_new_cell else new_cells
             candidate = distance + step_cost
             if is_new_cell:
                 candidate += new_cell_cost

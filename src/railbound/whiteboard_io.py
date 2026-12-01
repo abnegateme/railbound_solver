@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 
 from railbound.geometry import CellCoord
 from railbound.level import Port
 from railbound.whiteboard import (
     BoardDraft,
+    ButtonRailTile,
     ExcludedTile,
+    GateRailTile,
     GoalRailTile,
     ObstacleTile,
     PrimitiveKind,
@@ -40,6 +42,20 @@ def save_board_draft(board: BoardDraft, path: Path) -> None:
                 kind=PrimitiveKind.RAIL.value,
                 ports=[port.value for port in item.ports],
                 connection=[port.value for port in item.connection],
+            )
+        elif isinstance(item, ButtonRailTile):
+            record.update(
+                kind=PrimitiveKind.BUTTON.value,
+                ports=[port.value for port in item.ports],
+                connection=[port.value for port in item.connection],
+                channel=item.channel,
+            )
+        elif isinstance(item, GateRailTile):
+            record.update(
+                kind=PrimitiveKind.GATE.value,
+                ports=[port.value for port in item.ports],
+                channel=item.channel,
+                initial_state=item.initial_state,
             )
         elif isinstance(item, GoalRailTile):
             record.update(kind=PrimitiveKind.GOAL.value, port=item.port.value)
@@ -112,6 +128,35 @@ def load_board_draft(path: Path) -> BoardDraft:
                     connection=_connection(item.get("connection"), f"items[{index}].connection"),
                 ),
             )
+        elif kind == PrimitiveKind.BUTTON.value:
+            expected = {"cell", "kind", "ports", "channel"}
+            if "connection" in item:
+                expected.add("connection")
+            _require_fields(item, expected, index)
+            ports = _ports(item.get("ports"), f"items[{index}].ports")
+            connection = _connection(
+                item.get("connection", item.get("ports")), f"items[{index}].connection"
+            )
+            board.place(
+                cell,
+                ButtonRailTile(
+                    ports=ports,
+                    connection=connection,
+                    channel=_channel(item.get("channel"), f"items[{index}].channel"),
+                ),
+            )
+        elif kind == PrimitiveKind.GATE.value:
+            _require_fields(item, {"cell", "kind", "ports", "channel", "initial_state"}, index)
+            board.place(
+                cell,
+                GateRailTile(
+                    ports=_connection(item.get("ports"), f"items[{index}].ports"),
+                    channel=_channel(item.get("channel"), f"items[{index}].channel"),
+                    initial_state=_gate_state(
+                        item.get("initial_state"), f"items[{index}].initial_state"
+                    ),
+                ),
+            )
         elif kind == PrimitiveKind.GOAL.value:
             _require_fields(item, {"cell", "kind", "port"}, index)
             board.place(cell, GoalRailTile(port=_port(item.get("port"), f"items[{index}].port")))
@@ -182,3 +227,15 @@ def _require_fields(item: dict[str, Any], expected: set[str], index: int) -> Non
             *(f"unknown {field}" for field in unknown),
         ]
         raise ValueError(f"invalid items[{index}]: {', '.join(details)}")
+
+
+def _channel(value: object, name: str) -> str:
+    if not isinstance(value, str) or len(value) != 1 or not "A" <= value <= "Z":
+        raise ValueError(f"{name} must be a letter from A to Z")
+    return value
+
+
+def _gate_state(value: object, name: str) -> Literal["open", "closed"]:
+    if value not in ("open", "closed"):
+        raise ValueError(f"{name} must be open or closed")
+    return cast(Literal["open", "closed"], value)

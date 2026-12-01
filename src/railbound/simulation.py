@@ -65,6 +65,7 @@ class EventKind(StrEnum):
     """Structured events that together explain a replay trace."""
 
     MOVE = "move"
+    WAIT = "wait"
     TUNNEL_TRANSIT = "tunnel_transit"
     BUTTON_PRESS = "button_press"
     GATE_STATE_CHANGE = "gate_state_change"
@@ -234,6 +235,17 @@ class _MoveIntent:
 
 
 @dataclass(frozen=True, slots=True)
+class _WaitIntent:
+    """An actor held at its current cell by a closed destination gate."""
+
+    actor_id: str
+    source_cell: CellCoord
+    target_cell: CellCoord
+    entry_port: Port
+    gate_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class _TunnelTransit:
     """The transfer from an occupied tunnel mouth to its paired exit."""
 
@@ -313,25 +325,26 @@ def simulate(
     active_options = options or SimulationOptions()
     board = compile_board(level, placement)
     state = initial_state(level, board)
-    events: tuple[SimulationEvent, ...] = ()
+    events: list[SimulationEvent] = []
     while state.status is SimulationStatus.RUNNING:
         if state.tick >= active_options.max_ticks:
             limit_result = _step_limit(state)
             state = limit_result.state
-            events = (*events, *limit_result.events)
+            events.extend(limit_result.events)
             break
         step_result = step(state, board)
         state = step_result.state
-        events = (*events, *step_result.events)
-    return SimulationResult(final_state=state, events=events)
+        events.extend(step_result.events)
+    return SimulationResult(final_state=state, events=tuple(events))
 
 
 def step(state: SimulationState, board: CompiledBoard) -> StepResult:
     """Advance one atomic tick using the documented M7 precedence.
 
-    Movement samples the state at the beginning of the tick.  A movement
-    failure wins over collisions; collisions win over button effects; accepted
-    moves trigger buttons, whose toggles apply only after movement resolves.
+    Movement samples the state at the beginning of the tick. Closed gates
+    hold actors on the preceding rail. A movement failure wins over collisions;
+    collisions win over button effects. Accepted moves trigger buttons, whose
+    toggles apply only after movement resolves.
     Arrivals and terminal success are evaluated last.
     """
     if state.level_id != board.level_id:
@@ -348,6 +361,7 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
     }
     gate_statuses = {gate_state.gate_id: gate_state.status for gate_state in state.gate_states}
     intents: list[_MoveIntent] = []
+    waits: list[_WaitIntent] = []
     failures: list[SimulationFailure] = []
     for actor in state.actors:
         if actor.status is ActorStatus.ARRIVED:
@@ -355,6 +369,8 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
         result = _movement_intent(actor, board, switch_outputs, gate_statuses)
         if isinstance(result, SimulationFailure):
             failures.append(result)
+        elif isinstance(result, _WaitIntent):
+            waits.append(result)
         else:
             intents.append(result)
 
@@ -362,7 +378,7 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
         failure = failures[0]
         return _terminal_failure(state, tick=tick, failure=failure)
 
-    collision = _collision_failure(intents)
+    collision = _collision_failure(intents, waits)
     if collision is not None:
         return _terminal_failure(state, tick=tick, failure=collision)
 
@@ -373,6 +389,21 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
 
     events: list[SimulationEvent] = []
     move_events: dict[str, SimulationEvent] = {}
+    for wait in waits:
+        events.append(
+            _event(
+                state,
+                offset=len(events),
+                tick=tick,
+                kind=EventKind.WAIT,
+                phase=EventPhase.MOVEMENT,
+                actor_ids=(wait.actor_id,),
+                source_cell=wait.source_cell,
+                target_cell=wait.target_cell,
+                entry_port=wait.entry_port,
+                device_ids=(wait.gate_id,),
+            )
+        )
     for intent in intents:
         move_event = _event(
             state,
@@ -487,7 +518,7 @@ def _movement_intent(
     board: CompiledBoard,
     switch_outputs: dict[str, Port],
     gate_statuses: dict[str, GateStatus],
-) -> _MoveIntent | SimulationFailure:
+) -> _MoveIntent | _WaitIntent | SimulationFailure:
     """Derive one snapshot-based move, including departure from a tunnel mouth."""
     entry_port = _OPPOSITE_PORT[Port(actor.direction)]
     starting_tunnel = _tunnel_at(actor.cell, board)
@@ -505,9 +536,15 @@ def _movement_intent(
     target_entry = _cross_boundary(actor.cell, exit_port, board, actor.actor_id)
     if isinstance(target_entry, SimulationFailure):
         return target_entry
-    gate_failure = _gate_failure(target_entry, actor.actor_id, board, gate_statuses)
-    if gate_failure is not None:
-        return gate_failure
+    closed_gate_id = _closed_gate_id(target_entry, board, gate_statuses)
+    if closed_gate_id is not None:
+        return _WaitIntent(
+            actor_id=actor.actor_id,
+            source_cell=actor.cell,
+            target_cell=target_entry.cell,
+            entry_port=target_entry.port,
+            gate_id=closed_gate_id,
+        )
     # Entering a tunnel mouth uses this tick; transit begins from it next tick.
     return _MoveIntent(
         actor_id=actor.actor_id,
@@ -545,7 +582,7 @@ def _through_tunnel(
     entry_endpoint: TunnelEndpoint,
     board: CompiledBoard,
     gate_statuses: dict[str, GateStatus],
-) -> _MoveIntent | SimulationFailure:
+) -> _MoveIntent | _WaitIntent | SimulationFailure:
     """Move from an occupied tunnel mouth through its paired endpoint."""
     exit_endpoint = _tunnel_peer(entry_endpoint, board)
     target_entry = _cross_boundary(
@@ -557,11 +594,14 @@ def _through_tunnel(
     )
     if isinstance(target_entry, SimulationFailure):
         return target_entry
-    gate_failure = _gate_failure(target_entry, actor.actor_id, board, gate_statuses)
-    if gate_failure is not None:
-        return replace(
-            gate_failure,
-            device_ids=(entry_endpoint.id, exit_endpoint.id, *gate_failure.device_ids),
+    closed_gate_id = _closed_gate_id(target_entry, board, gate_statuses)
+    if closed_gate_id is not None:
+        return _WaitIntent(
+            actor_id=actor.actor_id,
+            source_cell=actor.cell,
+            target_cell=target_entry.cell,
+            entry_port=target_entry.port,
+            gate_id=closed_gate_id,
         )
     return _MoveIntent(
         actor_id=actor.actor_id,
@@ -622,23 +662,16 @@ def _has_entry_port(entry: PortNode, board: CompiledBoard) -> bool:
     return piece is not None and entry.port in piece.ports
 
 
-def _gate_failure(
+def _closed_gate_id(
     entry: PortNode,
-    actor_id: str,
     board: CompiledBoard,
     gate_statuses: dict[str, GateStatus],
-) -> SimulationFailure | None:
-    """Return a gate-blocked movement failure from the start-of-tick snapshot."""
+) -> str | None:
+    """Return the closed gate blocking entry at the start of this tick."""
     gate = next((gate for gate in board.gates if gate.cell == entry.cell), None)
     if gate is None or gate_statuses[gate.id] is GateStatus.OPEN:
         return None
-    return SimulationFailure(
-        reason=FailureReason.GATE_CLOSED,
-        actor_ids=(actor_id,),
-        target_cell=entry.cell,
-        entry_port=entry.port,
-        device_ids=(gate.id,),
-    )
+    return gate.id
 
 
 def _switch_at(cell: CellCoord, board: CompiledBoard) -> Switch | None:
@@ -660,8 +693,10 @@ def _tunnel_peer(endpoint: TunnelEndpoint, board: CompiledBoard) -> TunnelEndpoi
     )
 
 
-def _collision_failure(intents: list[_MoveIntent]) -> SimulationFailure | None:
-    """Return a deterministic collision selected from simultaneous intents."""
+def _collision_failure(
+    intents: list[_MoveIntent], waits: list[_WaitIntent]
+) -> SimulationFailure | None:
+    """Return a deterministic collision for moving and waiting actors."""
     by_target: dict[CellCoord, list[_MoveIntent]] = {}
     for intent in intents:
         by_target.setdefault(intent.target_cell, []).append(intent)
@@ -677,6 +712,15 @@ def _collision_failure(intents: list[_MoveIntent]) -> SimulationFailure | None:
             actor_ids=actor_ids,
             target_cell=target,
         )
+
+    for intent in intents:
+        for wait in waits:
+            if intent.target_cell == wait.source_cell:
+                return SimulationFailure(
+                    reason=FailureReason.COLLISION,
+                    actor_ids=tuple(sorted((intent.actor_id, wait.actor_id))),
+                    target_cell=wait.source_cell,
+                )
 
     intents_by_actor = {intent.actor_id: intent for intent in intents}
     for actor_id in sorted(intents_by_actor):
