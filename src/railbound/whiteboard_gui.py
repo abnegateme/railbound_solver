@@ -26,6 +26,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFrame,
     QFileDialog,
@@ -47,6 +48,7 @@ from railbound.level import Level, Port
 from railbound.solver import (
     CandidateOutcome,
     SolverLimits,
+    SolverOptions,
     SolverProgress,
     SolverResult,
     SolverSolution,
@@ -145,6 +147,10 @@ QSpinBox:hover {
 QSpinBox:focus {
     border: 2px solid #efb84a;
 }
+QCheckBox {
+    color: #dce8df;
+    spacing: 7px;
+}
 QPushButton#calculateButton {
     min-height: 38px;
     padding: 0 22px;
@@ -236,9 +242,10 @@ QStatusBar {
 
 
 class _SolverThread(QThread):
-    """Own one constructive search and its cooperative stop state."""
+    """Own constructive search and its pause, resume, and stop signals."""
 
     progress = Signal(object)
+    solution_found = Signal(object)
     planning_limit_reached = Signal(int)
     result_ready = Signal(object)
     failed = Signal(str)
@@ -248,6 +255,9 @@ class _SolverThread(QThread):
         self._level = level
         self._stop_requested = Event()
         self._resume_requested = Event()
+        self._auto_continue = Event()
+        self._pause_requested = Event()
+        self._waiting_for_more = Event()
         self._completed_batches = 0
 
     def request_stop(self) -> None:
@@ -255,8 +265,30 @@ class _SolverThread(QThread):
         self._stop_requested.set()
         self._resume_requested.set()
 
+    def request_pause(self) -> None:
+        """Pause at the next route-state batch boundary."""
+        self._pause_requested.set()
+
+    def pause_requested(self) -> bool:
+        """Return whether a manual pause has been requested."""
+        return self._pause_requested.is_set()
+
+    def is_waiting_for_more(self) -> bool:
+        """Return whether the planner is blocked for user input."""
+        return self._waiting_for_more.is_set() and not self._resume_requested.is_set()
+
+    def set_auto_continue(self, enabled: bool) -> None:
+        """Set automatic continuation and release a non-manual pause."""
+        if enabled:
+            self._auto_continue.set()
+            if self._waiting_for_more.is_set() and not self._pause_requested.is_set():
+                self._resume_requested.set()
+        else:
+            self._auto_continue.clear()
+
     def continue_search(self) -> None:
-        """Resume the paused planner with one more equal-sized batch."""
+        """Resume the paused planner, keeping the auto-continue preference."""
+        self._pause_requested.clear()
         self._resume_requested.set()
 
     def run(self) -> None:
@@ -292,19 +324,32 @@ class _SolverThread(QThread):
         def wait_for_more() -> bool:
             if self._stop_requested.is_set():
                 return False
-            self._resume_requested.clear()
-            if self._stop_requested.is_set():
-                return False
             self._completed_batches += 1
+            if self._auto_continue.is_set() and not self._pause_requested.is_set():
+                return True
+            self._resume_requested.clear()
+            self._waiting_for_more.set()
+            if self._auto_continue.is_set() and not self._pause_requested.is_set():
+                self._waiting_for_more.clear()
+                return True
+            if self._stop_requested.is_set():
+                self._waiting_for_more.clear()
+                return False
             self.planning_limit_reached.emit(self._completed_batches)
             self._resume_requested.wait()
+            self._waiting_for_more.clear()
             return not self._stop_requested.is_set()
+
+        def publish_solution(solution: SolverSolution) -> None:
+            self.solution_found.emit(solution)
 
         try:
             result = solve(
                 self._level,
                 SolverLimits(max_ticks=_INTERACTIVE_MAX_TICKS),
+                options=SolverOptions(retain_unoptimized_solution=True),
                 progress_observer=observe,
+                solution_observer=publish_solution,
                 stop_requested=self._stop_requested.is_set,
                 continue_planning=wait_for_more,
             )
@@ -417,7 +462,16 @@ class SketchBoard(QWidget):
             item = self._board.item_at(cell)
             if isinstance(
                 item,
-                (RailTile, ButtonRailTile, GateRailTile, GoalRailTile, WagonRailTile, TunnelTile),
+                (
+                    RailTile,
+                    ButtonRailTile,
+                    SwitchRailTile,
+                    GateRailTile,
+                    GoalRailTile,
+                    WagonRailTile,
+                    StationTile,
+                    TunnelTile,
+                ),
             ):
                 self._rotation_origin = (
                     cell,
@@ -437,11 +491,11 @@ class SketchBoard(QWidget):
         dx, dy = point.x() - center.x(), point.y() - center.y()
         if hypot(dx, dy) >= min(area.width(), area.height()) * 0.12:
             return atan2(dy, dx)
-        if isinstance(item, (RailTile, ButtonRailTile)):
+        if isinstance(item, (RailTile, ButtonRailTile, SwitchRailTile)):
             port = item.connection[0]
         elif isinstance(item, GateRailTile):
             port = item.ports[0]
-        elif isinstance(item, WagonRailTile):
+        elif isinstance(item, (WagonRailTile, StationTile)):
             port = item.direction
         elif isinstance(item, (GoalRailTile, TunnelTile)):
             port = item.port
@@ -1056,23 +1110,38 @@ class WhiteboardWindow(QMainWindow):
         self._next_solution_button.clicked.connect(self._show_next_solution)
         solution_controls.addWidget(self._next_solution_button)
         solution_controls.addStretch()
+        center_layout.addLayout(solution_controls)
+
+        search_controls = QHBoxLayout()
+        search_controls.setSpacing(10)
+        self._auto_continue_checkbox = QCheckBox("Auto continue")
+        self._auto_continue_checkbox.setToolTip(
+            "Continue through route batches until paused, stopped, or solved"
+        )
+        self._auto_continue_checkbox.toggled.connect(self._auto_continue_changed)
+        search_controls.addWidget(self._auto_continue_checkbox)
+        search_controls.addStretch()
         self._search_progress = QProgressBar()
         self._search_progress.setRange(0, 0)
         self._search_progress.setTextVisible(False)
         self._search_progress.setFixedWidth(130)
         self._search_progress.hide()
-        solution_controls.addWidget(self._search_progress)
-        self._continue_button = QPushButton("Continue search")
-        self._continue_button.setToolTip(
-            f"Explore another {PLANNING_STATES_PER_BATCH:,} route states"
+        search_controls.addWidget(self._search_progress)
+        self._pause_button = QPushButton("Pause")
+        self._pause_button.setToolTip(
+            f"Pause after the current batch of {PLANNING_STATES_PER_BATCH:,} route states"
         )
+        self._pause_button.clicked.connect(self._pause_solver)
+        search_controls.addWidget(self._pause_button)
+        self._continue_button = QPushButton("Continue search")
+        self._continue_button.setToolTip("Resume search using the current Auto continue setting")
         self._continue_button.clicked.connect(self._continue_solver)
         self._continue_button.hide()
-        solution_controls.addWidget(self._continue_button)
+        search_controls.addWidget(self._continue_button)
         self._stop_button = QPushButton("Stop search")
         self._stop_button.clicked.connect(self._stop_solver)
-        solution_controls.addWidget(self._stop_button)
-        center_layout.addLayout(solution_controls)
+        search_controls.addWidget(self._stop_button)
+        center_layout.addLayout(search_controls)
         layout.addWidget(center, stretch=1)
         self._inspector_panel = self._build_inspector()
         layout.addWidget(self._inspector_panel)
@@ -1790,7 +1859,9 @@ class WhiteboardWindow(QMainWindow):
         self._search_progress.show()
 
         thread = _SolverThread(level, self)
+        thread.set_auto_continue(self._auto_continue_checkbox.isChecked())
         thread.progress.connect(self._solver_progressed)
+        thread.solution_found.connect(self._solver_solution_found)
         thread.planning_limit_reached.connect(self._solver_limit_reached)
         thread.result_ready.connect(self._solver_completed)
         thread.failed.connect(self._solver_failed)
@@ -1805,11 +1876,6 @@ class WhiteboardWindow(QMainWindow):
         if not isinstance(progress, SolverProgress):
             return
         self._last_solver_progress = progress
-        if progress.outcome in {
-            CandidateOutcome.FAILED,
-            CandidateOutcome.SUCCEEDED,
-        }:
-            self._canvas.set_solution(progress.placement)
         elapsed = (
             monotonic() - self._search_started_at if self._search_started_at is not None else 0.0
         )
@@ -1822,25 +1888,43 @@ class WhiteboardWindow(QMainWindow):
             }:
                 total = f"/{budget}" if budget is not None else ""
                 stage = f" · building partial graph {rail_count}{total} rail(s)"
-            elif progress.outcome in {
-                CandidateOutcome.FAILED,
-                CandidateOutcome.SUCCEEDED,
-            }:
-                stage = f" · fully connected candidate {rail_count} rail(s)"
+            elif progress.outcome is CandidateOutcome.FAILED:
+                stage = f" · rejected candidate {rail_count} rail(s)"
+            elif progress.outcome is CandidateOutcome.SUCCEEDED:
+                stage = f" · verified candidate {rail_count} rail(s)"
             else:
                 stage = f" · rejected optimization trial {rail_count} rail(s)"
         elif budget is not None:
             stage = f" · rail layer {progress.rail_layer}/{budget}"
         else:
             stage = ""
-        self._solution_position.setText(
+        message = (
             f"{self._duration_text(elapsed)} · {progress.search_steps:,} states · "
             f"{progress.placements_considered:,} complete candidates{stage}"
         )
+        if self._solver_solutions:
+            self.statusBar().showMessage(message)
+        else:
+            self._solution_position.setText(message)
+
+    @Slot(object)
+    def _solver_solution_found(self, solution: object) -> None:
+        if not isinstance(solution, SolverSolution) or solution in self._solver_solutions:
+            return
+        self._solver_solutions.append(solution)
+        if self._solution_index < 0:
+            self._solution_index = 0
+            self._show_selected_solution()
+        else:
+            self._update_solution_controls()
 
     @Slot(int)
     def _solver_limit_reached(self, completed_batches: int) -> None:
-        if self._solver_thread is None or self._solver_stop_pending:
+        if (
+            self._solver_thread is None
+            or self._solver_stop_pending
+            or not self._solver_thread.is_waiting_for_more()
+        ):
             return
         self._solver_paused = True
         self._search_paused_at = monotonic()
@@ -1848,11 +1932,32 @@ class WhiteboardWindow(QMainWindow):
         self._continue_button.show()
         self._update_solution_controls()
         explored = completed_batches * PLANNING_STATES_PER_BATCH
-        self._solution_position.setText(f"Paused · {explored:,} route states")
+        if not self._solver_solutions:
+            self._solution_position.setText(f"Paused · {explored:,} route states")
         self.statusBar().showMessage(
             f"Planning paused after {explored:,} route states. "
-            f"Continue explores another {PLANNING_STATES_PER_BATCH:,}."
+            "Continue resumes using the current Auto continue setting."
         )
+
+    def _auto_continue_changed(self, checked: bool) -> None:
+        thread = self._solver_thread
+        if thread is None:
+            return
+        thread.set_auto_continue(checked)
+        if checked and self._solver_paused and not thread.pause_requested():
+            self._continue_solver()
+        elif not self._solver_paused:
+            mode = "on" if checked else "off"
+            self.statusBar().showMessage(f"Automatic continuation {mode}")
+        self._update_solution_controls()
+
+    def _pause_solver(self) -> None:
+        thread = self._solver_thread
+        if thread is None or self._solver_paused or self._solver_stop_pending:
+            return
+        thread.request_pause()
+        self._update_solution_controls()
+        self.statusBar().showMessage("Pausing after the current route batch…")
 
     def _continue_solver(self) -> None:
         if self._solver_thread is None or not self._solver_paused:
@@ -1863,9 +1968,11 @@ class WhiteboardWindow(QMainWindow):
         self._search_paused_at = None
         self._continue_button.hide()
         self._search_progress.show()
-        self._solution_position.setText("Continuing the search…")
+        if not self._solver_solutions:
+            self._solution_position.setText("Continuing the search…")
         self.statusBar().showMessage("Continuing the search…")
         self._solver_thread.continue_search()
+        self._update_solution_controls()
 
     @Slot(object)
     def _solver_completed(self, result: object) -> None:
@@ -1936,12 +2043,13 @@ class WhiteboardWindow(QMainWindow):
         self._search_paused_at = None
         self._continue_button.hide()
         self._solver_thread.request_stop()
-        self._stop_button.setEnabled(False)
+        self._update_solution_controls()
         progress = self._last_solver_progress
         searched = f" after {progress.search_steps:,} states" if progress is not None else ""
-        self._solution_position.setText(
-            f"Stopping{searched} · retaining {len(self._solver_solutions)} solution(s)…"
-        )
+        if not self._solver_solutions:
+            self._solution_position.setText(
+                f"Stopping{searched} · retaining {len(self._solver_solutions)} solution(s)…"
+            )
 
     def _show_previous_solution(self) -> None:
         if self._solution_index > 0:
@@ -1968,17 +2076,20 @@ class WhiteboardWindow(QMainWindow):
     def _update_solution_controls(self) -> None:
         count = len(self._solver_solutions)
         position = self._solution_index + 1 if self._solution_index >= 0 else 0
+        thread = self._solver_thread
         self._previous_solution_button.setEnabled(position > 1)
         self._next_solution_button.setEnabled(0 < position < count)
-        self._stop_button.setEnabled(
-            self._solver_thread is not None and not self._solver_stop_pending
-        )
+        self._stop_button.setEnabled(thread is not None and not self._solver_stop_pending)
         self._continue_button.setEnabled(
-            self._solver_thread is not None
-            and self._solver_paused
-            and not self._solver_stop_pending
+            thread is not None and self._solver_paused and not self._solver_stop_pending
         )
-        self._edit_button.setEnabled(self._solver_thread is None and bool(count))
+        self._pause_button.setEnabled(
+            thread is not None
+            and not self._solver_paused
+            and not self._solver_stop_pending
+            and not thread.pause_requested()
+        )
+        self._edit_button.setEnabled(thread is None and bool(count))
 
     def _set_editor_locked(self, locked: bool) -> None:
         self._palette_panel.setEnabled(not locked)

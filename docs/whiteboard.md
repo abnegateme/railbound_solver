@@ -36,8 +36,8 @@ change the letter or track side. Solve requires exactly two exits per letter.
 A closed gate holds a wagon on the previous rail. A button pressed during a
 tick changes gate and channel-switch states for the next tick. The inspector
 lets you set two or three directions and the active junction connection for a
-button rail. Gates have two track sides. The channel switch uses three track sides and a selected
-initial route. All three devices use a channel from A to Z. At least one gate
+button rail. Gates have two track sides. The channel switch uses three track
+sides and a selected initial route. All three devices use a channel from A to Z. At least one gate
 or channel switch must share every button channel before solving. The station
 inspector selects its wagon number and arrow direction. The number must match a
 wagon, and the arrow must point inside the board toward a rail-capable cell.
@@ -49,8 +49,9 @@ existing primitive to select and edit it in the inspector. Hold the left mouse
 button and drag around a cell to rotate a rail, button, gate, channel switch,
 station, goal, wagon, or tunnel in 90° steps; this also works immediately after
 placing one. The rail's shape and primary connection rotate together, while
-wagon and station numbers and tunnel pair letters stay the same. Right-click removes the primitive. Rows and columns may be
-changed immediately while the board is empty. Once primitives are
+wagon and station numbers and tunnel pair letters stay the same. Right-click
+removes the primitive. Rows and columns may be changed immediately while the
+board is empty. Once primitives are
 introduced, the grid may only shrink as far as its
 last occupied row and column, so resizing never discards level objects.
 
@@ -63,12 +64,16 @@ empty grid, default rail budget, rail tool, and unsaved state.
 **Solve** validates and formalizes the drawing, then constructs a connected
 placement allowed by the current rail inventory and simulator rules. The
 search runs in the background and can be stopped while retaining a solution
-already found. The fast planner pauses after each batch of 50,000 explored
-route states. **Continue search** explores another equal batch without
-restarting; the pause shows the cumulative state count. **Stop search** also
-works while paused. Routes exceeding the available rail count are rejected
-before a complete network is assembled. If even the lower bound exceeds the
-budget, the editor reports the minimum before starting search.
+already found. With **Auto continue** off, the fast planner pauses after
+each batch of 50,000 explored route states. **Continue search** explores
+another batch without restarting. With **Auto continue** on, the planner
+crosses batch boundaries without waiting. **Pause** requests a stop at the
+next batch boundary; **Continue search** resumes it with the current
+auto-continue setting. **Stop search** works both while running and while
+paused. The pause shows the cumulative state count. Routes exceeding the
+available rail count are rejected before a complete network is assembled. If
+even the lower bound exceeds the budget, the editor reports the minimum before
+starting search.
 An indeterminate activity bar reports elapsed time, explored search states,
 complete candidates, and the size of the partial graph currently being
 constructed; an exact percentage is not available without first performing
@@ -76,17 +81,15 @@ the same recursive search.
 The displayed partial-graph size is construction depth, not a candidate sent
 to replay. A connected candidate is counted only after every wagon has a route
 to its required goal in that same placement.
-Internal partial graphs are reported only as counters and are not drawn as
-solutions. The board displays a candidate only after the same placement has
-connected every wagon to the goal and entered replay. Preview cadence adapts to
-half the measured candidate period and is capped at 60 frames per second;
-newer candidates replace older paint requests instead of accumulating a frame
-queue.
-Every verified solution is available through the previous/next controls and is
-drawn over the same board after the search completes or is stopped. Its caption
-retains the elapsed time at which that solution was found, so the timing remains
-visible after search progress disappears. Drawing and hover highlighting are
-locked during search and solution review; choose
+Internal partial graphs are reported only as counters. Only simulator-verified
+solutions are drawn on the board. Rejected replay candidates are counted in
+search progress but never shown as solutions. Progress updates are sampled at
+a cadence based on candidate speed, capped at 60 updates per second.
+Verified solutions appear as they are found. The placement before rail removal
+remains available alongside the reduced placement; use the previous/next
+controls to switch between them. Each caption retains the time at which that
+solution was found. Drawing and hover highlighting are locked during search
+and solution review; choose
 **Edit level** to clear the solution overlay and resume editing.
 Placeable rails remain limited to straight, curved, and three-way switch pieces.
 The data model reserves four-way topology for possible later levels, but the
@@ -103,9 +106,11 @@ budget-valid solution (including those on 1-11A) never enter route search.
 The solver grows one connected graph backward from the goal and replays a
 candidate as soon as that component reaches every wagon. Every intermediate
 placement therefore remains connected to the goal. Once replay succeeds, it
-tries to remove rails one by one; a removal is kept only when the smaller
-placement also succeeds. An optimistic common-network bound still rejects
-branches that cannot connect all wagons sharing a goal within the budget.
+retains the original placement and tries to remove rails one by one; a removal
+is kept only when the smaller placement also succeeds. The final reduced
+placement is retained separately when it differs. An optimistic common-network
+bound still rejects branches that cannot connect all wagons sharing a goal
+within the budget.
 The fast path first treats wagons and the goal as known graph terminals. New
 cells carry a construction cost, reused cells do not, and only after a complete
 shared network is selected does the solver assign concrete rail shapes.

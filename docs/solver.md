@@ -4,8 +4,10 @@
 through the deterministic simulator. A placement is a solution only when that
 replay finishes with `SimulationStatus.SUCCESS`. The default API call returns
 the first solution after removing every individually redundant rail it can
-find; `find_all=True` continues through all candidates produced by the selected
-search policy and remains available for diagnostics.
+find. `SolverOptions(retain_unoptimized_solution=True)` also retains the
+simulator-verified placement before removal, followed by its reduced version
+when different. `find_all=True` continues through all candidates produced by
+the selected search policy and remains available for diagnostics.
 
 ```python
 from pathlib import Path
@@ -89,7 +91,8 @@ through different construction orders share one canonical signature.
 As soon as every required actor-to-goal route exists, the candidate is replayed
 without padding it to an exact rail-count layer. After a successful replay,
 rails are removed one at a time and a removal is retained only when the smaller
-placement still succeeds.
+placement still succeeds. The whiteboard keeps both the original and the
+reduced verified placements for selection with its solution controls.
 The default solver first evaluates the known wagon and goal terminals as a
 weighted port graph. It plans the declared arrival order first, then other
 wagon construction orders to expose different merge points. A buildable cell

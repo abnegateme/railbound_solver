@@ -105,6 +105,7 @@ class SolverOptions:
     solution_optimization: bool = True
     constructive_fallback: bool = False
     pruning_predicates: tuple[PruningPredicate, ...] = ()
+    retain_unoptimized_solution: bool = False
 
     @classmethod
     def baseline(cls) -> SolverOptions:
@@ -380,6 +381,8 @@ def solve(
     """Find simulator-verified placements within ``limits``.
 
     By default the first constructed solution is greedily reduced and returned.
+    ``retain_unoptimized_solution=True`` also keeps the verified placement
+    before reduction, allowing both versions to be selected.
     ``find_all=True`` continues through every canonical connected candidate
     produced by the constructive search or until ``stop_requested`` returns
     true. ``solution_observer`` receives every verified solution immediately.
@@ -412,6 +415,27 @@ def solve(
         counters.planning_states_visited = count
 
     solutions: list[SolverSolution] = []
+    seen_solutions: set[tuple[tuple[int, int, str, str, str], ...]] = set()
+
+    def retain_verified(placement: RailPlacement, replay: _ReplaySummary) -> None:
+        simulation = replay.simulation
+        assert simulation is not None and simulation.succeeded
+        if active_options.retain_unoptimized_solution:
+            signature = _placement_key(placement)
+            if signature in seen_solutions:
+                return
+            seen_solutions.add(signature)
+        solution = SolverSolution(
+            placement=placement,
+            simulation=simulation,
+            trace=simulation.events,
+            placements_considered=counters.placements_considered,
+            elapsed_seconds=perf_counter() - started_at,
+        )
+        solutions.append(solution)
+        if solution_observer is not None:
+            solution_observer(solution)
+
     predicates = active_options.pruning_predicates
     connectivity_pruner = ConnectivityPruner()
     forced_pruner = ForcedPlacementPruner.for_level(level)
@@ -499,6 +523,10 @@ def solve(
         counters.events_emitted += replay.events_emitted
         counters.transposition_hits += replay.transposition_hits
         if replay.simulation is not None and replay.simulation.succeeded:
+            original = placement
+            if active_options.solution_optimization and active_options.retain_unoptimized_solution:
+                _notify_progress(progress_observer, placement, CandidateOutcome.SUCCEEDED, counters)
+                retain_verified(placement, replay)
             if active_options.solution_optimization:
                 placement, replay = _optimize_verified_placement(
                     level,
@@ -512,19 +540,13 @@ def solve(
                     stop_requested=stop_requested,
                     placement_limit=placement_limit,
                 )
-            simulation = replay.simulation
-            assert simulation is not None
-            _notify_progress(progress_observer, placement, CandidateOutcome.SUCCEEDED, counters)
-            solution = SolverSolution(
-                placement=placement,
-                simulation=simulation,
-                trace=simulation.events,
-                placements_considered=counters.placements_considered,
-                elapsed_seconds=perf_counter() - started_at,
-            )
-            solutions.append(solution)
-            if solution_observer is not None:
-                solution_observer(solution)
+            if (
+                placement != original
+                or not active_options.retain_unoptimized_solution
+                or not active_options.solution_optimization
+            ):
+                _notify_progress(progress_observer, placement, CandidateOutcome.SUCCEEDED, counters)
+            retain_verified(placement, replay)
             if not find_all:
                 return _result(
                     status=SolverStatus.SOLVED,
@@ -1192,6 +1214,22 @@ def _optimize_verified_placement(
         if not improved:
             break
     return best, best_replay
+
+
+def _placement_key(placement: RailPlacement) -> tuple[tuple[int, int, str, str, str], ...]:
+    """Identify a placement independently of rail declaration order."""
+    return tuple(
+        sorted(
+            (
+                rail.cell.row,
+                rail.cell.col,
+                rail.piece_kind.value,
+                rail.orientation.value,
+                rail.switch_output.value if rail.switch_output is not None else "",
+            )
+            for rail in placement.rails
+        )
+    )
 
 
 def _runtime_state_key(state: SimulationState) -> tuple[object, ...]:
