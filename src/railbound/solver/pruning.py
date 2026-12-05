@@ -16,7 +16,7 @@ from itertools import count
 from typing import Protocol
 
 from railbound.geometry import CellCoord
-from railbound.level import Actor, ArrivalRequirement, Level, Port, TunnelEndpoint
+from railbound.level import Actor, ArrivalRequirement, Level, Port, Station, TunnelEndpoint
 from railbound.topology import RailPieceKind, RailPlacement, rail_piece_transitions
 
 
@@ -301,7 +301,7 @@ def iter_planned_route_transitions(
     priority_rank = {actor_id: rank for rank, actor_id in enumerate(priority_order)}
     new_cell_cost = len(requirements) + 1
     ordered_actor_ids = tuple(actor_order)
-    static_timing = not (level.buttons or level.gates)
+    static_timing = not (level.buttons or level.gates or level.stations)
     yielded_networks = 0
     seen_networks: set[tuple[tuple[int, int, str, str], ...]] = set()
 
@@ -368,6 +368,11 @@ def iter_planned_route_transitions(
             step_cost=step_cost,
             new_cell_cost=new_cell_cost,
             minimum_steps=minimum_steps,
+            required_cells=frozenset(
+                _station_rail_cell(station)
+                for station in level.stations
+                if station.number == actor.number
+            ),
             transition_compatible=transition_compatible,
             continuation=continuation,
             stop_requested=stop_requested,
@@ -428,6 +433,7 @@ def _iter_weighted_routes(
     step_cost: int,
     new_cell_cost: int,
     minimum_steps: int,
+    required_cells: frozenset[CellCoord],
     transition_compatible: _TransitionCompatibility | None,
     continuation: PlanningContinuation | None,
     stop_requested: Callable[[], bool] | None,
@@ -489,6 +495,8 @@ def _iter_weighted_routes(
             and cell == requirement.target_cell
             and (requirement.entry_port is None or entry_port is requirement.entry_port)
         ):
+            if not required_cells <= {route_cell for route_cell, _ in route}:
+                continue
             yield route, route_transitions
             yielded_routes += 1
             if continuation is None and yielded_routes >= _MAX_ROUTES_PER_ACTOR:
@@ -560,13 +568,19 @@ def _iter_weighted_routes(
             )
 
 
+def _station_rail_cell(station: Station) -> CellCoord:
+    """Return the rail cell pointed to by a station."""
+    row_delta, col_delta = _PORT_OFFSETS[station.direction]
+    return CellCoord(row=station.cell.row + row_delta, col=station.cell.col + col_delta)
+
+
 def forced_placement_cells(level: Level) -> frozenset[CellCoord]:
     """Return buildable cells that every coarse actor-to-goal route needs.
 
-    Actor starts and arrival targets without an existing traversable object
-    are always required.  Other cells are included only when removing the
-    cell disconnects an actor from its required target in an optimistic cell
-    graph.  Tunnel pairs are included as extra graph edges.
+    Station targets on buildable cells are required. Actor starts and arrival
+    targets without an existing traversable object are also required. Other
+    cells are included when removing them disconnects an actor from its
+    target in an optimistic cell graph. Tunnel pairs provide extra edges.
     """
     buildable = frozenset(level.buildable_cells)
     existing = {
@@ -575,7 +589,9 @@ def forced_placement_cells(level: Level) -> frozenset[CellCoord]:
         *(endpoint.cell for endpoint in level.tunnel_endpoints),
     }
     actors = {actor.id: actor for actor in level.actors}
-    required: set[CellCoord] = set()
+    required: set[CellCoord] = {
+        cell for station in level.stations if (cell := _station_rail_cell(station)) in buildable
+    }
     for requirement in level.win_condition.required_arrivals:
         actor_cell = actors[requirement.actor_id].cell
         if actor_cell in buildable and actor_cell not in existing:

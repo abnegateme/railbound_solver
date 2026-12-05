@@ -847,7 +847,7 @@ def _iter_planned_candidates(
             )
             # Static route lengths predict arrival order only when devices
             # cannot hold an actor or change its path. Replay checks timing.
-            if not (level.buttons or level.gates) and any(
+            if not (level.buttons or level.gates or level.stations) and any(
                 earlier >= later
                 for earlier, later in zip(ordered_steps, ordered_steps[1:], strict=False)
             ):
@@ -1208,6 +1208,9 @@ def _runtime_state_key(state: SimulationState) -> tuple[object, ...]:
             for actor in state.actors
         ),
         state.arrived_actor_ids,
+        state.station_wait_actor_ids,
+        state.station_waited_once_actor_ids,
+        state.visited_station_ids,
         tuple((switch.switch_id, switch.selected_output) for switch in state.switch_states),
         tuple((gate.gate_id, gate.status) for gate in state.gate_states),
     )

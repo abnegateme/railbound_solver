@@ -13,7 +13,15 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from railbound.geometry import CellCoord
-from railbound.level import ArrivalRequirement, Direction, Level, Port, Switch, TunnelEndpoint
+from railbound.level import (
+    ArrivalRequirement,
+    Direction,
+    Level,
+    Port,
+    Station,
+    Switch,
+    TunnelEndpoint,
+)
 from railbound.topology import CompiledBoard, PortNode, RailPlacement, compile_board
 
 
@@ -48,6 +56,7 @@ class FailureReason(StrEnum):
     GATE_CLOSED = "gate_closed"
     COLLISION = "collision"
     ARRIVAL_ORDER = "arrival_order"
+    STATION_MISSED = "station_missed"
     STEP_LIMIT = "step_limit"
 
 
@@ -144,6 +153,10 @@ class SimulationState:
     arrival_order: tuple[str, ...]
     switch_states: tuple[SwitchState, ...] = ()
     gate_states: tuple[GateState, ...] = ()
+    # Pending station stops; the second set has completed the first wait tick.
+    station_wait_actor_ids: tuple[str, ...] = ()
+    station_waited_once_actor_ids: tuple[str, ...] = ()
+    visited_station_ids: tuple[str, ...] = ()
     tick: int = 0
     arrived_actor_ids: tuple[str, ...] = ()
     status: SimulationStatus = SimulationStatus.RUNNING
@@ -167,6 +180,22 @@ class SimulationState:
         gate_ids = tuple(gate_state.gate_id for gate_state in self.gate_states)
         if gate_ids != tuple(sorted(gate_ids)) or len(set(gate_ids)) != len(gate_ids):
             raise ValueError("simulation gate states must be unique and ordered by gate_id")
+        if any(actor_id not in actor_ids for actor_id in self.station_wait_actor_ids):
+            raise ValueError("station waits must refer to simulation actors")
+        if len(set(self.station_wait_actor_ids)) != len(self.station_wait_actor_ids):
+            raise ValueError("station waits must not repeat an actor_id")
+        if self.station_wait_actor_ids != tuple(sorted(self.station_wait_actor_ids)):
+            raise ValueError("station waits must be ordered by actor_id")
+        if self.station_waited_once_actor_ids != tuple(
+            sorted(set(self.station_waited_once_actor_ids))
+        ):
+            raise ValueError("actors waiting a second station tick must be unique and ordered")
+        if not set(self.station_waited_once_actor_ids) <= set(self.station_wait_actor_ids):
+            raise ValueError("second station waits require a pending station wait")
+        if any(actor_id in self.arrived_actor_ids for actor_id in self.station_wait_actor_ids):
+            raise ValueError("arrived actors cannot wait at a station")
+        if self.visited_station_ids != tuple(sorted(set(self.visited_station_ids))):
+            raise ValueError("visited stations must be unique and ordered by station ID")
         if any(actor_id not in actor_ids for actor_id in self.arrived_actor_ids):
             raise ValueError("arrived_actor_ids must refer to simulation actors")
         if len(set(self.arrived_actor_ids)) != len(self.arrived_actor_ids):
@@ -236,13 +265,13 @@ class _MoveIntent:
 
 @dataclass(frozen=True, slots=True)
 class _WaitIntent:
-    """An actor held at its current cell by a closed destination gate."""
+    """An actor held by a closed gate or station."""
 
     actor_id: str
     source_cell: CellCoord
     target_cell: CellCoord
     entry_port: Port
-    gate_id: str
+    device_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +311,7 @@ def initial_state(
         raise ValueError(f"compiled board targets {board.level_id!r}, not level {level.id!r}")
     switches = level.switches if board is None else board.switches
     gates = level.gates if board is None else board.gates
+    stations = level.stations if board is None else board.stations
     actors = tuple(
         sorted(
             (
@@ -295,11 +325,14 @@ def initial_state(
             key=lambda actor: actor.actor_id,
         )
     )
+    initial_station_ids, initial_wait_actor_ids = _initial_station_state(level, stations)
     return SimulationState(
         level_id=level.id,
         actors=actors,
         arrival_requirements=level.win_condition.required_arrivals,
         arrival_order=level.win_condition.arrival_order,
+        station_wait_actor_ids=initial_wait_actor_ids,
+        visited_station_ids=initial_station_ids,
         switch_states=tuple(
             SwitchState(switch_id=switch.id, selected_output=switch.initial_output)
             for switch in sorted(switches, key=lambda switch: switch.id)
@@ -309,6 +342,24 @@ def initial_state(
             for gate in sorted(gates, key=lambda gate: gate.id)
         ),
     )
+
+
+def _initial_station_state(
+    level: Level, stations: tuple[Station, ...]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Count numbered wagons already at a station rail at tick zero."""
+    actor_cells_by_number = {actor.number: actor.cell for actor in level.actors}
+    visited = tuple(
+        sorted(
+            station.id
+            for station in stations
+            if actor_cells_by_number[station.number]
+            == _station_target(station.cell, station.direction)
+        )
+    )
+    waiting_numbers = {station.number for station in stations if station.id in visited}
+    waiting = tuple(sorted(actor.id for actor in level.actors if actor.number in waiting_numbers))
+    return visited, waiting
 
 
 def simulate(
@@ -366,6 +417,18 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
     for actor in state.actors:
         if actor.status is ActorStatus.ARRIVED:
             continue
+        if actor.actor_id in state.station_wait_actor_ids:
+            stations = _matching_stations(board, actor.actor_id, actor.cell)
+            waits.append(
+                _WaitIntent(
+                    actor_id=actor.actor_id,
+                    source_cell=actor.cell,
+                    target_cell=actor.cell,
+                    entry_port=_OPPOSITE_PORT[Port(actor.direction)],
+                    device_ids=tuple(sorted(station.id for station in stations)),
+                )
+            )
+            continue
         result = _movement_intent(actor, board, switch_outputs, gate_statuses)
         if isinstance(result, SimulationFailure):
             failures.append(result)
@@ -383,6 +446,9 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
         return _terminal_failure(state, tick=tick, failure=collision)
 
     arrivals = [intent for intent in intents if _matching_requirement(state, intent) is not None]
+    station_failure = _station_requirement_failure(state, board, intents, arrivals)
+    if station_failure is not None:
+        return _terminal_failure(state, tick=tick, failure=station_failure)
     order_failure = _arrival_order_failure(state, arrivals)
     if order_failure is not None:
         return _terminal_failure(state, tick=tick, failure=order_failure)
@@ -401,7 +467,7 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
                 source_cell=wait.source_cell,
                 target_cell=wait.target_cell,
                 entry_port=wait.entry_port,
-                device_ids=(wait.gate_id,),
+                device_ids=wait.device_ids,
             )
         )
     for intent in intents:
@@ -471,8 +537,9 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
         gate_statuses=gate_statuses,
         tick=tick,
         emitted_event_count=len(events),
+        board=board,
     )
-    if _is_success(updated):
+    if _is_success(updated, board):
         events.append(
             _event(
                 updated,
@@ -508,6 +575,13 @@ def _validate_runtime_state(state: SimulationState, board: CompiledBoard) -> Non
     if tuple(value.gate_id for value in state.gate_states) != expected_gate_ids:
         raise ValueError("simulation gate states do not match board gates")
     switches_by_id = {switch.id: switch for switch in board.switches}
+    for actor in state.actors:
+        if actor.actor_id in state.station_wait_actor_ids and not _matching_stations(
+            board, actor.actor_id, actor.cell
+        ):
+            raise ValueError("station wait actor is not on its numbered station rail")
+    if set(state.visited_station_ids) - {station.id for station in board.stations}:
+        raise ValueError("visited stations do not match board stations")
     for switch_state in state.switch_states:
         if switch_state.selected_output not in switches_by_id[switch_state.switch_id].output_ports:
             raise ValueError("simulation switch state selects an unavailable output")
@@ -543,7 +617,7 @@ def _movement_intent(
             source_cell=actor.cell,
             target_cell=target_entry.cell,
             entry_port=target_entry.port,
-            gate_id=closed_gate_id,
+            device_ids=(closed_gate_id,),
         )
     # Entering a tunnel mouth uses this tick; transit begins from it next tick.
     return _MoveIntent(
@@ -601,7 +675,7 @@ def _through_tunnel(
             source_cell=actor.cell,
             target_cell=target_entry.cell,
             entry_port=target_entry.port,
-            gate_id=closed_gate_id,
+            device_ids=(closed_gate_id,),
         )
     return _MoveIntent(
         actor_id=actor.actor_id,
@@ -869,6 +943,7 @@ def _updated_state(
     gate_statuses: dict[str, GateStatus],
     tick: int,
     emitted_event_count: int,
+    board: CompiledBoard,
 ) -> SimulationState:
     """Apply accepted movement and deferred device effects atomically."""
     intent_by_actor = {intent.actor_id: intent for intent in intents}
@@ -891,9 +966,27 @@ def _updated_state(
                 status=status,
             )
         )
+    station_visits = {
+        (intent.actor_id, station.id)
+        for intent in intents
+        for station in _matching_stations(board, intent.actor_id, intent.target_cell)
+    }
+    first_wait_ids = set(state.station_wait_actor_ids) - set(state.station_waited_once_actor_ids)
+    station_wait_actor_ids = tuple(
+        sorted(
+            first_wait_ids
+            | {actor_id for actor_id, _ in station_visits if actor_id not in arriving_actor_ids}
+        )
+    )
+    visited_station_ids = tuple(
+        sorted(set(state.visited_station_ids) | {station_id for _, station_id in station_visits})
+    )
     return replace(
         state,
         actors=tuple(moved_actors),
+        station_wait_actor_ids=station_wait_actor_ids,
+        station_waited_once_actor_ids=tuple(sorted(first_wait_ids)),
+        visited_station_ids=visited_station_ids,
         switch_states=tuple(
             SwitchState(switch_id=switch_id, selected_output=selected_output)
             for switch_id, selected_output in sorted(switch_outputs.items())
@@ -906,6 +999,55 @@ def _updated_state(
         tick=tick,
         next_event_sequence=state.next_event_sequence + emitted_event_count,
     )
+
+
+def _station_target(cell: CellCoord, direction: Port) -> CellCoord:
+    """Return the neighbouring rail marked by a station arrow."""
+    row_delta, col_delta = _PORT_OFFSETS[direction]
+    return CellCoord(row=cell.row + row_delta, col=cell.col + col_delta)
+
+
+def _matching_stations(board: CompiledBoard, actor_id: str, cell: CellCoord) -> tuple[Station, ...]:
+    """Return stations assigned to this actor and pointing at this cell."""
+    number = next((actor.number for actor in board.actors if actor.id == actor_id), None)
+    return tuple(
+        station
+        for station in board.stations
+        if station.number == number and _station_target(station.cell, station.direction) == cell
+    )
+
+
+def _station_requirement_failure(
+    state: SimulationState,
+    board: CompiledBoard,
+    intents: list[_MoveIntent],
+    arrivals: list[_MoveIntent],
+) -> SimulationFailure | None:
+    """Reject an arrival before its wagon has visited every assigned station."""
+    visited = set(state.visited_station_ids) | {
+        station.id
+        for intent in intents
+        for station in _matching_stations(board, intent.actor_id, intent.target_cell)
+    }
+    for intent in arrivals:
+        number = next(actor.number for actor in board.actors if actor.id == intent.actor_id)
+        missing = tuple(
+            sorted(
+                station.id
+                for station in board.stations
+                if station.number == number and station.id not in visited
+            )
+        )
+        if missing:
+            return SimulationFailure(
+                reason=FailureReason.STATION_MISSED,
+                actor_ids=(intent.actor_id,),
+                source_cell=intent.source_cell,
+                target_cell=intent.target_cell,
+                entry_port=intent.entry_port,
+                device_ids=missing,
+            )
+    return None
 
 
 def _matching_requirement(state: SimulationState, intent: _MoveIntent) -> ArrivalRequirement | None:
@@ -924,8 +1066,10 @@ def _matching_requirement(state: SimulationState, intent: _MoveIntent) -> Arriva
     )
 
 
-def _is_success(state: SimulationState) -> bool:
-    """Return whether all arrivals and their optional relative order are satisfied."""
+def _is_success(state: SimulationState, board: CompiledBoard) -> bool:
+    """Return whether all arrivals and station visits are satisfied."""
+    if set(state.visited_station_ids) != {station.id for station in board.stations}:
+        return False
     required_actor_ids = {requirement.actor_id for requirement in state.arrival_requirements}
     if set(state.arrived_actor_ids) != required_actor_ids:
         return False

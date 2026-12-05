@@ -17,11 +17,13 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from railbound.geometry import CellCoord
 from railbound.level import (
+    Actor,
     Button,
     Gate,
     Identifier,
     Level,
     Port,
+    Station,
     Switch,
     TrackPiece,
     TrackTransition,
@@ -162,6 +164,8 @@ class CompiledBoard:
     switches: tuple[Switch, ...] = ()
     buttons: tuple[Button, ...] = ()
     gates: tuple[Gate, ...] = ()
+    stations: tuple[Station, ...] = ()
+    actors: tuple[Actor, ...] = ()
     tunnel_endpoints: tuple[TunnelEndpoint, ...] = ()
 
     def piece_at(self, cell: CellCoord) -> CompiledPiece | None:
@@ -480,6 +484,8 @@ def compile_board(level: Level, placement: RailPlacement) -> CompiledBoard:
         ),
         buttons=level.buttons,
         gates=level.gates,
+        stations=level.stations,
+        actors=level.actors,
         tunnel_endpoints=level.tunnel_endpoints,
     )
 

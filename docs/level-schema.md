@@ -39,7 +39,7 @@ save_level(level, Path("output/level.json"))
 | `buildable_cells` | The complete set of cells in which a future `RailPlacement` may propose a rail. Obstacles are excluded. |
 | `fixed_tracks` | Immutable track pieces, specified by ports and internal transitions; one-port pieces are terminals. |
 | `actors` | Required initial actors, with position, travel direction, type, and optional number/color. |
-| `switches`, `buttons`, `gates`, `tunnel_endpoints` | Optional device layers with observed M7 runtime behavior. |
+| `switches`, `buttons`, `gates`, `stations`, `tunnel_endpoints` | Optional device layers with runtime behavior. |
 | `rail_inventory` | A non-negative `total_budget`, per-`piece_kind` counts, or both. |
 | `win_condition` | Required arrivals, their optional actor-ID ordering, and/or required actor couplings. |
 
@@ -96,6 +96,12 @@ channel. The perpendicular branch and selected main-line port connect in both
 directions; the other main-line port merges one-way into the selected port.
 The reverse transition from the selected port to the other main-line port is
 not available.
+
+Stations occupy blocked cells, carry a wagon number, and point to an
+adjacent rail-capable cell. The number must identify exactly one actor. That
+wagon must visit the indicated rail before reaching its goal. It pauses for
+two full ticks after entry, then continues. A wagon already on the indicated
+rail at tick zero counts as a visit and waits during its first two ticks.
 
 At runtime, entering a button toggles every same-channel gate and switch after
 the tick's movements resolve. A closed gate holds a wagon on the preceding rail until it opens. Entering

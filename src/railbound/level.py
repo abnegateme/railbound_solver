@@ -191,6 +191,15 @@ class Gate(_FrozenModel):
     initial_state: Literal["open", "closed"]
 
 
+class Station(_FrozenModel):
+    """A blocked station cell assigned to one numbered wagon."""
+
+    id: Identifier
+    cell: CellCoord
+    direction: Port
+    number: Annotated[int, Field(gt=0)] = 1
+
+
 class TunnelEndpoint(_FrozenModel):
     """One tunnel mouth; equal ports provide a bidirectional one-sided exit."""
 
@@ -288,6 +297,7 @@ class Level(_FrozenModel):
     switches: tuple[Switch, ...] = ()
     buttons: tuple[Button, ...] = ()
     gates: tuple[Gate, ...] = ()
+    stations: tuple[Station, ...] = ()
     tunnel_endpoints: tuple[TunnelEndpoint, ...] = ()
     rail_inventory: RailInventory
     win_condition: WinCondition
@@ -302,6 +312,7 @@ class Level(_FrozenModel):
         self._validate_cell_collection(self.switches, "switches", lambda value: value.cell)
         self._validate_cell_collection(self.buttons, "buttons", lambda value: value.cell)
         self._validate_cell_collection(self.gates, "gates", lambda value: value.cell)
+        self._validate_cell_collection(self.stations, "stations", lambda value: value.cell)
         self._validate_cell_collection(
             self.tunnel_endpoints, "tunnel_endpoints", lambda value: value.cell
         )
@@ -324,6 +335,8 @@ class Level(_FrozenModel):
         for switch in self.switches:
             for port in (switch.entry_port, *switch.output_ports):
                 self._validate_inward_port(switch.cell, port, f"switch {switch.id!r}")
+        for station in self.stations:
+            self._validate_inward_port(station.cell, station.direction, f"station {station.id!r}")
         for endpoint in self.tunnel_endpoints:
             self._validate_inward_port(
                 endpoint.cell,
@@ -347,7 +360,22 @@ class Level(_FrozenModel):
         buildable_cells = _cell_keys(self.buildable_cells)
         if fixed_track_cells & buildable_cells:
             raise ValueError("buildable_cells cannot contain a fixed track")
+        station_cells = _cell_keys(station.cell for station in self.stations)
+        station_occupied = station_cells & (
+            buildable_cells
+            | fixed_track_cells
+            | _cell_keys(switch.cell for switch in self.switches)
+            | _cell_keys(button.cell for button in self.buttons)
+            | _cell_keys(gate.cell for gate in self.gates)
+            | _cell_keys(actor.cell for actor in self.actors)
+        )
+        if station_occupied:
+            row, col = min(station_occupied)
+            raise ValueError(f"station occupies a rail or device at ({row}, {col})")
         tunnel_cells = _cell_keys(endpoint.cell for endpoint in self.tunnel_endpoints)
+        if station_cells & tunnel_cells:
+            row, col = min(station_cells & tunnel_cells)
+            raise ValueError(f"station occupies a tunnel endpoint at ({row}, {col})")
         if tunnel_cells & buildable_cells:
             raise ValueError("buildable_cells cannot contain a tunnel endpoint")
         occupied_tunnel_cells = tunnel_cells & _cell_keys(
@@ -372,6 +400,7 @@ class Level(_FrozenModel):
             *[switch.id for switch in self.switches],
             *[button.id for button in self.buttons],
             *[gate.id for gate in self.gates],
+            *[station.id for station in self.stations],
             *[endpoint.id for endpoint in self.tunnel_endpoints],
         ]
         duplicates = _duplicates(entity_ids)
@@ -384,6 +413,7 @@ class Level(_FrozenModel):
         self._validate_win_condition_references(actor_ids)
         self._validate_tunnel_pairs()
         self._validate_button_targets()
+        self._validate_station_wagons()
         return self
 
     def is_in_bounds(self, cell: CellCoord) -> bool:
@@ -506,6 +536,15 @@ class Level(_FrozenModel):
                 raise ValueError(f"tunnel pair {pair_id!r} must contain exactly two endpoints")
             if endpoints[0].cell == endpoints[1].cell:
                 raise ValueError(f"tunnel pair {pair_id!r} endpoints must occupy different cells")
+
+    def _validate_station_wagons(self) -> None:
+        """Require one wagon with the indicated number for every station."""
+        for station in self.stations:
+            matches = [actor for actor in self.actors if actor.number == station.number]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"station {station.id!r} requires exactly one wagon numbered {station.number}"
+                )
 
     def _validate_button_targets(self) -> None:
         """Require every simulated button channel to control a device."""

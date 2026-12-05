@@ -19,6 +19,7 @@ from railbound.level import (
     Port,
     RailInventory,
     RailPieceCount,
+    Station,
     Switch,
     TerrainCell,
     TrackPiece,
@@ -32,6 +33,8 @@ class PrimitiveKind(StrEnum):
     """The basic tools currently available in the editor palette."""
 
     OBSTACLE = "obstacle"
+    STATION = "station"
+    SWITCH = "channel_switch"
     EXCLUDED = "excluded"
     RAIL = "rail"
     BUTTON = "button"
@@ -44,6 +47,18 @@ class PrimitiveKind(StrEnum):
 @dataclass(frozen=True, slots=True)
 class ObstacleTile:
     """A cell which cannot contain or accept rail."""
+
+
+@dataclass(frozen=True, slots=True)
+class StationTile:
+    """A blocked passenger station assigned to one numbered wagon."""
+
+    direction: Port = Port.EAST
+    number: int = 1
+
+    def __post_init__(self) -> None:
+        if self.number < 1:
+            raise ValueError("a station wagon number must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +103,22 @@ class ButtonRailTile:
         if len(self.ports) not in (2, 3):
             raise ValueError("a button rail must have two or three ports")
         RailTile(ports=self.ports, connection=self.connection)
+        if len(self.channel) != 1 or not "A" <= self.channel <= "Z":
+            raise ValueError("a device channel must have one letter from A to Z")
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchRailTile:
+    """A three-port rail toggled by buttons on its channel."""
+
+    ports: tuple[Port, Port, Port] = (Port.NORTH, Port.EAST, Port.WEST)
+    connection: tuple[Port, Port] = (Port.NORTH, Port.EAST)
+    channel: str = "A"
+
+    def __post_init__(self) -> None:
+        RailTile(ports=self.ports, connection=self.connection)
+        if len(self.ports) != 3 or _switch_branch(self.ports) not in self.connection:
+            raise ValueError("a channel switch must connect its branch to one output")
         if len(self.channel) != 1 or not "A" <= self.channel <= "Z":
             raise ValueError("a device channel must have one letter from A to Z")
 
@@ -140,8 +171,10 @@ class TunnelTile:
 type BoardItem = (
     ExcludedTile
     | ObstacleTile
+    | StationTile
     | RailTile
     | ButtonRailTile
+    | SwitchRailTile
     | GateRailTile
     | GoalRailTile
     | WagonRailTile
@@ -244,6 +277,18 @@ def rotate_board_item(item: BoardItem, quarter_turns: int) -> BoardItem:
             connection=(rotate_port(item.connection[0]), rotate_port(item.connection[1])),
             channel=item.channel,
         )
+    if isinstance(item, SwitchRailTile):
+        return SwitchRailTile(
+            ports=(
+                rotate_port(item.ports[0]),
+                rotate_port(item.ports[1]),
+                rotate_port(item.ports[2]),
+            ),
+            connection=(rotate_port(item.connection[0]), rotate_port(item.connection[1])),
+            channel=item.channel,
+        )
+    if isinstance(item, StationTile):
+        return StationTile(direction=rotate_port(item.direction), number=item.number)
     if isinstance(item, GateRailTile):
         return GateRailTile(
             ports=(rotate_port(item.ports[0]), rotate_port(item.ports[1])),
@@ -279,6 +324,14 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
     numbers = [wagon.number for _, wagon in wagons]
     if len(set(numbers)) != len(numbers):
         raise ValueError("wagon numbers must be unique")
+    station_numbers = {
+        item.number
+        for _, items in ordered_items
+        if items and isinstance(item := items[-1], StationTile)
+    }
+    missing_numbers = sorted(station_numbers - set(numbers))
+    if missing_numbers:
+        raise ValueError(f"station {missing_numbers[0]} requires a matching wagon")
     tunnels = [
         (cell, item)
         for cell, items in ordered_items
@@ -293,6 +346,7 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
     switches: list[Switch] = []
     buttons: list[Button] = []
     gates: list[Gate] = []
+    stations: list[Station] = []
     terrain: list[TerrainCell] = []
     occupied = set(board.occupied_cells)
     for cell, items in ordered_items:
@@ -302,9 +356,19 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
         cell_id = f"r{cell.row}-c{cell.col}"
         if isinstance(item, ObstacleTile):
             terrain.append(TerrainCell(cell=cell, kind="obstacle"))
+        elif isinstance(item, StationTile):
+            terrain.append(TerrainCell(cell=cell, kind="station"))
+            stations.append(
+                Station(
+                    id=f"station-{cell_id}",
+                    cell=cell,
+                    direction=item.direction,
+                    number=item.number,
+                )
+            )
         elif isinstance(item, ExcludedTile):
             terrain.append(TerrainCell(cell=cell, kind="solver-excluded"))
-        elif isinstance(item, (RailTile, ButtonRailTile)):
+        elif isinstance(item, (RailTile, ButtonRailTile, SwitchRailTile)):
             if len(item.ports) == 3:
                 branch = _switch_branch(item.ports)
                 outputs = tuple(
@@ -322,6 +386,7 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
                         entry_port=branch,
                         output_ports=(outputs[0], outputs[1]),
                         initial_output=selected,
+                        channel=item.channel if isinstance(item, SwitchRailTile) else None,
                     )
                 )
             else:
@@ -422,6 +487,7 @@ def formalize_board(board: BoardDraft, *, level_id: str = "whiteboard") -> Level
         switches=tuple(switches),
         buttons=tuple(buttons),
         gates=tuple(gates),
+        stations=tuple(stations),
         tunnel_endpoints=tuple(
             TunnelEndpoint(
                 id=f"tunnel-{item.pair_id}-r{cell.row}-c{cell.col}",

@@ -17,6 +17,8 @@ from railbound.whiteboard import (
     ObstacleTile,
     PrimitiveKind,
     RailTile,
+    StationTile,
+    SwitchRailTile,
     TunnelTile,
     WagonRailTile,
 )
@@ -35,6 +37,12 @@ def save_board_draft(board: BoardDraft, path: Path) -> None:
         record: dict[str, Any] = {"cell": {"row": cell.row, "col": cell.col}}
         if isinstance(item, ObstacleTile):
             record["kind"] = PrimitiveKind.OBSTACLE.value
+        elif isinstance(item, StationTile):
+            record.update(
+                kind=PrimitiveKind.STATION.value,
+                direction=item.direction.value,
+                number=item.number,
+            )
         elif isinstance(item, ExcludedTile):
             record["kind"] = PrimitiveKind.EXCLUDED.value
         elif isinstance(item, RailTile):
@@ -46,6 +54,13 @@ def save_board_draft(board: BoardDraft, path: Path) -> None:
         elif isinstance(item, ButtonRailTile):
             record.update(
                 kind=PrimitiveKind.BUTTON.value,
+                ports=[port.value for port in item.ports],
+                connection=[port.value for port in item.connection],
+                channel=item.channel,
+            )
+        elif isinstance(item, SwitchRailTile):
+            record.update(
+                kind=PrimitiveKind.SWITCH.value,
                 ports=[port.value for port in item.ports],
                 connection=[port.value for port in item.connection],
                 channel=item.channel,
@@ -116,6 +131,18 @@ def load_board_draft(path: Path) -> BoardDraft:
         if kind == PrimitiveKind.OBSTACLE.value:
             _require_fields(item, {"cell", "kind"}, index)
             board.place(cell, ObstacleTile())
+        elif kind == PrimitiveKind.STATION.value:
+            expected = {"cell", "kind", "direction"}
+            if "number" in item:
+                expected.add("number")
+            _require_fields(item, expected, index)
+            board.place(
+                cell,
+                StationTile(
+                    direction=_port(item.get("direction"), f"items[{index}].direction"),
+                    number=_integer(item.get("number", 1), f"items[{index}].number"),
+                ),
+            )
         elif kind == PrimitiveKind.EXCLUDED.value:
             _require_fields(item, {"cell", "kind"}, index)
             board.place(cell, ExcludedTile())
@@ -142,6 +169,19 @@ def load_board_draft(path: Path) -> BoardDraft:
                 ButtonRailTile(
                     ports=ports,
                     connection=connection,
+                    channel=_channel(item.get("channel"), f"items[{index}].channel"),
+                ),
+            )
+        elif kind == PrimitiveKind.SWITCH.value:
+            _require_fields(item, {"cell", "kind", "ports", "connection", "channel"}, index)
+            ports = _ports(item.get("ports"), f"items[{index}].ports")
+            if len(ports) != 3:
+                raise ValueError(f"items[{index}].ports must contain three directions")
+            board.place(
+                cell,
+                SwitchRailTile(
+                    ports=(ports[0], ports[1], ports[2]),
+                    connection=_connection(item.get("connection"), f"items[{index}].connection"),
                     channel=_channel(item.get("channel"), f"items[{index}].channel"),
                 ),
             )

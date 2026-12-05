@@ -1,8 +1,8 @@
 # Deterministic simulation (M6–M7)
 
 M6 replays rails; M7 adds observed World 2–4 devices. The board is immutable;
-`SimulationState` holds selected switch outputs and gate states. Coupling is
-unsupported.
+`SimulationState` holds selected switch outputs, gate states, station
+visits, and pending waits. Coupling is unsupported.
 
 ## Replay a placement
 
@@ -48,9 +48,10 @@ Every `step()` uses one immutable input state:
    A base placeable switch has no channel. A wagon first moves onto a
    tunnel mouth. On the following tick it crosses to the rail beside the
    paired mouth; that transfer takes one tick.
-3. A closed gate holds the actor on its current cell for this tick and emits
-   a `wait` event. If an intent cannot enter a track, reaches an unconnected
-   port, or exits the board, finish atomically with the first actor-ID-ordered
+3. A closed gate or a stop at a station assigned to the actor holds it on
+   its current cell for this tick and emits a `wait` event. If an intent
+   cannot enter a track, reaches an unconnected port, or exits the board,
+   finish atomically with the first actor-ID-ordered
    failure.
 4. Detect simultaneous same-cell, head-on edge-swap, shared-tunnel, and
    collisions between moving and waiting actors. Sharing a target cell is a
@@ -62,8 +63,10 @@ Every `step()` uses one immutable input state:
 6. Each press toggles every same-channel gate and switch in global device-ID
    order. Multiple presses on a channel therefore toggle its targets once per
    press and can leave them unchanged after an even number of presses.
-7. Mark matching arrival requirements as complete, then evaluate their
-   optional relative order and emit success if all are met.
+7. Record station visits made by the assigned wagons. Reject an arrival
+   that leaves one of its stations unvisited, then evaluate arrival order.
+   Emit success only when all required arrivals and station visits are
+   complete.
 
 A button cannot open a gate for the same tick. A waiting actor can enter it
 on the next tick after the button opens it. Buttons toggle; an unchannelled
@@ -87,8 +90,17 @@ at one. Failures are:
 - `collision`: simultaneous intents share a target cell, swap an edge, share
   a tunnel, or enter a waiting actor's cell.
 - `arrival_order`: a newly completed arrival contradicts `arrival_order`.
+- `station_missed`: a wagon reaches its goal without visiting an assigned station.
 - `step_limit`: the configured replay bound was exhausted.
 
 Events also contain `phase`, `device_ids`, optional before/after values, and
 causal IDs. Moves cause tunnel/button events; button events cause state
 changes. Shared tunnels report `collision` and both endpoint IDs.
+
+A passenger station has the same number as its assigned wagon and points from
+its blocked cell to one neighbouring rail. Only that wagon stops when entering
+the rail. It waits during the next two movement ticks, then continues. The
+visit fulfills a required station stop, and both waits participate in
+collision detection like a closed gate wait. Wagons starting on the indicated
+rail fulfill the visit at tick zero and wait during their first two ticks.
+Visits and remaining waits are part of the solver runtime state.

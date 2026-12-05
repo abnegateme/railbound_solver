@@ -123,7 +123,7 @@ def render_level_schematic(level: Level, *, cell_size: int = 72) -> ColorImage:
         for terrain in level.terrain
         if (terrain.cell.row, terrain.cell.col) not in buildable
         and (terrain.cell.row, terrain.cell.col) not in fixed_track_cells
-    }
+    } | {(station.cell.row, station.cell.col) for station in level.stations}
     for row in range(level.rows):
         for col in range(level.cols):
             top_left = (padding + col * cell_size, padding + row * cell_size)
@@ -274,6 +274,7 @@ def _draw_schematic_entities(
         *((item.cell, "S") for item in level.switches),
         *((item.cell, "B") for item in level.buttons),
         *((item.cell, "G") for item in level.gates),
+        *((item.cell, str(item.number)) for item in level.stations),
         *((item.cell, item.pair_id[:2].upper()) for item in level.tunnel_endpoints),
     ):
         center = _schematic_center(cell, padding, cell_size)
@@ -287,6 +288,12 @@ def _draw_schematic_entities(
             2,
             cv2.LINE_AA,
         )
+    for station in level.stations:
+        center = _schematic_center(station.cell, padding, cell_size)
+        edge = _schematic_port(station.cell, station.direction, padding, cell_size)
+        start = ((center[0] + edge[0]) // 2, (center[1] + edge[1]) // 2)
+        end = ((center[0] + 3 * edge[0]) // 4, (center[1] + 3 * edge[1]) // 4)
+        cv2.arrowedLine(image, start, end, _MAGENTA, 2, cv2.LINE_AA, tipLength=0.4)
 
 
 def _validate_image_dimensions(image: NDArray[np.uint8], grid: GridGeometry) -> None:
