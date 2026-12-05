@@ -71,11 +71,10 @@ Every actor cell contains a fixed straight aligned with the actor direction.
 Every arrival target contains a fixed one-port terminal matching its required
 `entry_port`. Neither kind of cell is buildable or may contain a switch, but
 its fixed topology may be entered again on a later tick. Ports on fixed tracks,
-switches, tunnels, and arrival requirements must face another in-bounds cell;
-the level cannot describe track beyond the grid. The sole exception is the
-rear orientation port beneath a starting actor: it is a virtual origin for a
-car already standing on that rail, not a constructed connection outside the
-board. The actor's forward direction must still lead to an in-bounds cell.
+switches, tunnels, and arrival requirements must face an in-bounds rail-capable
+cell. The rear port beneath a starting actor is a virtual origin for a car
+already standing on that rail; it may face an obstacle or the board edge. The
+actor's forward direction must still lead to an in-bounds rail-capable cell.
 In interactive annotation the goal field stores the wagon's arrival direction;
 formalization converts it to the opposite cell-edge `entry_port`.
 
@@ -84,7 +83,10 @@ formalization converts it to the opposite cell-edge `entry_port`.
 The loader rejects duplicate entity IDs across tracks, actors, and devices;
 duplicate cells within a single layer; fixed tracks on buildable cells;
 out-of-bounds coordinates; unknown actor IDs in a win condition; and tunnel
-pair IDs that do not have exactly two endpoints in distinct cells. A switch
+pair IDs that do not have exactly two endpoints in distinct cells. Tunnel
+mouths occupy their cells and cannot overlap buildable cells, fixed tracks,
+actors, or other devices. Equal `entry_port` and `exit_port` describe a
+one-sided mouth that connects to the paired exit in both directions. A switch
 has one entry and two distinct outputs, and its initial output must be one of
 them. A switch may declare a button `channel`; it is otherwise fixed at its
 initial output. Buttons use the observed `toggle` activation behavior, and
@@ -96,7 +98,7 @@ The reverse transition from the selected port to the other main-line port is
 not available.
 
 At runtime, entering a button toggles every same-channel gate and switch after
-the tick's movements resolve. A closed gate blocks entry to its cell. Entering
+the tick's movements resolve. A closed gate holds a wagon on the preceding rail until it opens. Entering
 a tunnel endpoint through its `entry_port` transfers the actor through its
 pair and out of the paired endpoint's `exit_port` in that same tick. Full
 precedence and event-trace semantics are documented in

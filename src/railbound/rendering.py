@@ -274,7 +274,7 @@ def _draw_schematic_entities(
         *((item.cell, "S") for item in level.switches),
         *((item.cell, "B") for item in level.buttons),
         *((item.cell, "G") for item in level.gates),
-        *((item.cell, "T") for item in level.tunnel_endpoints),
+        *((item.cell, item.pair_id[:2].upper()) for item in level.tunnel_endpoints),
     ):
         center = _schematic_center(cell, padding, cell_size)
         cv2.putText(

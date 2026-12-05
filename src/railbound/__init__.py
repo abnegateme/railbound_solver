@@ -137,6 +137,7 @@ from railbound.solver import (
     SolverStatus,
     benchmark_search,
     iter_placement_candidates,
+    searchable_buildable_cells,
     solve,
 )
 from railbound.topology import (
@@ -153,9 +154,18 @@ from railbound.topology import (
     rail_piece_transitions,
     validate_placement,
 )
+from railbound.whiteboard import BoardDraft, ExcludedTile, TunnelTile, formalize_board
+from railbound.whiteboard_io import (
+    WHITEBOARD_RULESET_VERSION,
+    WHITEBOARD_SCHEMA_VERSION,
+    load_board_draft,
+    save_board_draft,
+)
 
 __all__ = [
     "ActorFeature",
+    "BoardDraft",
+    "ExcludedTile",
     "CandidateOutcome",
     "CellAnnotation",
     "CellCoord",
@@ -195,6 +205,8 @@ __all__ = [
     "PruningPredicate",
     "RULESET_VERSION",
     "RECOGNITION_SCHEMA_VERSION",
+    "WHITEBOARD_RULESET_VERSION",
+    "WHITEBOARD_SCHEMA_VERSION",
     "RailInventory",
     "RailPieceKind",
     "RailPlacement",
@@ -234,6 +246,7 @@ __all__ = [
     "TopologyFeature",
     "TriggerFeature",
     "TunnelEndpoint",
+    "TunnelTile",
     "WinCondition",
     "UnmodeledFeature",
     "Actor",
@@ -256,9 +269,12 @@ __all__ = [
     "benchmark_search",
     "compile_board",
     "formalize_annotations",
+    "formalize_board",
     "initial_state",
     "iter_placement_candidates",
+    "searchable_buildable_cells",
     "load_crop_manifest",
+    "load_board_draft",
     "load_level_draft",
     "load_level",
     "load_placement",
@@ -271,6 +287,7 @@ __all__ = [
     "render_detection_overlay",
     "rail_piece_transitions",
     "save_crop_manifest",
+    "save_board_draft",
     "save_level_draft",
     "save_level",
     "save_placement",

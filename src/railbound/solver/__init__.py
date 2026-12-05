@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
+from itertools import permutations
 from time import perf_counter
 from typing import Protocol
 
@@ -23,11 +25,16 @@ from railbound.simulation import (
 from railbound.solver.pruning import (
     ConnectivityPruner,
     ForcedPlacementPruner,
+    PlanningContinuation,
     PruningPredicate,
     arrivals_are_reachable,
     forced_placement_cells,
+    minimum_additional_rails,
     minimum_required_rails,
+    iter_planned_route_transitions,
     reachable_build_frontier,
+    reachable_goal_frontier,
+    searchable_buildable_cells,
 )
 from railbound.topology import (
     PlacedRail,
@@ -50,6 +57,7 @@ class SolverStatus(StrEnum):
 class CandidateOutcome(StrEnum):
     """How one visualized state left the deterministic search."""
 
+    EXPLORING = "exploring"
     BRANCH_PRUNED = "branch_pruned"
     PRUNED = "pruned"
     FAILED = "failed"
@@ -93,6 +101,9 @@ class SolverOptions:
     forced_placements: bool = True
     heuristic_ordering: bool = True
     transposition_cache: bool = True
+    constructive_search: bool = True
+    solution_optimization: bool = True
+    constructive_fallback: bool = False
     pruning_predicates: tuple[PruningPredicate, ...] = ()
 
     @classmethod
@@ -103,6 +114,9 @@ class SolverOptions:
             forced_placements=False,
             heuristic_ordering=False,
             transposition_cache=False,
+            constructive_search=False,
+            solution_optimization=False,
+            constructive_fallback=False,
         )
 
 
@@ -122,6 +136,8 @@ class SearchStats:
     custom_placements_pruned: int = 0
     transposition_hits: int = 0
     elapsed_seconds: float = 0.0
+    partial_states_visited: int = 0
+    planning_states_visited: int = 0
 
     @property
     def generated_placements(self) -> int:
@@ -137,6 +153,15 @@ class SearchStats:
             + self.custom_placements_pruned
         )
 
+    @property
+    def search_steps(self) -> int:
+        """Return the broadest available count of explored search states."""
+        return max(
+            self.planning_states_visited,
+            self.partial_states_visited,
+            self.placements_considered,
+        )
+
 
 SolverStatistics = SearchStats
 
@@ -149,6 +174,7 @@ class SolverSolution:
     simulation: SimulationResult
     trace: tuple[SimulationEvent, ...]
     placements_considered: int
+    elapsed_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,11 +214,25 @@ class SolverProgress:
     simulations: int
     branches_pruned: int = 0
     open_cells: tuple[CellCoord, ...] = ()
+    partial_states_visited: int = 0
+    planning_states_visited: int = 0
+    target_rail_count: int | None = None
 
     @property
     def search_steps(self) -> int:
         """Return a monotonic count suitable for sampling search progress."""
-        return self.placements_considered + self.branches_pruned
+        return max(
+            self.planning_states_visited,
+            self.partial_states_visited,
+            self.placements_considered,
+        )
+
+    @property
+    def rail_layer(self) -> int:
+        """Return the exact-size placement layer currently being searched."""
+        if self.target_rail_count is not None:
+            return self.target_rail_count
+        return len(self.placement.rails)
 
 
 class SolverProgressObserver(Protocol):
@@ -208,7 +248,7 @@ class SolverSolutionObserver(Protocol):
 
 
 class SolverStopPredicate(Protocol):
-    """Return whether an exhaustive search should stop cooperatively."""
+    """Return whether the active search should stop cooperatively."""
 
     def __call__(self) -> bool: ...
 
@@ -270,6 +310,8 @@ class _SearchCounters:
     runtime_states_visited: int = 0
     events_emitted: int = 0
     maximum_rails_considered: int = 0
+    partial_states_visited: int = 0
+    planning_states_visited: int = 0
     connectivity_branches_pruned: int = 0
     connectivity_placements_pruned: int = 0
     forced_cells: int = 0
@@ -291,23 +333,32 @@ class _ReplaySummary:
 def iter_placement_candidates(
     level: Level, *, max_rails: int | None = None
 ) -> Iterator[RailPlacement]:
-    """Yield connected placements in canonical iterative-deepening order.
+    """Yield connected placements in canonical descending-budget order.
 
-    Candidates start with the empty placement and then increase rail count by
-    one.  Every added rail must continue the port frontier reachable from an
-    actor start.  Shapes use the declared :class:`RailPieceKind` order and
-    clockwise orientations; topologically duplicate rotations are omitted.
+    Candidates start at the usable inventory capacity and decrease to the
+    optimistic shared-network lower bound. Every added rail must continue the
+    port frontier reachable from an actor start. Shapes use the declared
+    :class:`RailPieceKind` order and clockwise orientations; topologically
+    duplicate rotations are omitted.
     """
     if max_rails is not None and max_rails < 0:
         raise ValueError("max_rails must be non-negative or None")
 
-    cells = tuple(sorted(level.buildable_cells, key=_cell_key))
     kind_limits = _kind_limits(level)
-    capacity = _placement_capacity(level, cells=cells, kind_limits=kind_limits)
+    initial_cells = tuple(sorted(searchable_buildable_cells(level), key=_cell_key))
+    capacity = _placement_capacity(level, cells=initial_cells, kind_limits=kind_limits)
     if max_rails is not None:
         capacity = min(capacity, max_rails)
+    cells = tuple(
+        sorted(
+            searchable_buildable_cells(level, maximum_rails=capacity),
+            key=_cell_key,
+        )
+    )
+    capacity = min(capacity, len(cells))
 
-    for rail_count in range(capacity + 1):
+    minimum_rails = minimum_required_rails(level)
+    for rail_count in range(capacity, minimum_rails - 1, -1):
         yield from _connected_placements_with_rail_count(
             level,
             rail_count=rail_count,
@@ -324,31 +375,62 @@ def solve(
     stop_requested: SolverStopPredicate | None = None,
     *,
     find_all: bool = False,
+    continue_planning: Callable[[], bool] | None = None,
 ) -> SolverResult:
     """Find simulator-verified placements within ``limits``.
 
-    By default the first solution is returned for backward compatibility.
-    ``find_all=True`` continues until the finite placement space is exhausted
-    or ``stop_requested`` returns true. ``solution_observer`` receives every
-    verified solution immediately. Search remains iterative by rail count, so
-    solutions are ordered by rail count and then canonical candidate order.
+    By default the first constructed solution is greedily reduced and returned.
+    ``find_all=True`` continues through every canonical connected candidate
+    produced by the constructive search or until ``stop_requested`` returns
+    true. ``solution_observer`` receives every verified solution immediately.
+    Candidate construction order is stable. ``continue_planning`` is
+    called after each equal batch of route-state expansions; returning true
+    resumes the same search without replaying explored states.
     """
     active_limits = limits or SolverLimits()
     active_options = options or SolverOptions()
     started_at = perf_counter()
+
+    def resume_planning() -> bool:
+        nonlocal started_at
+        assert continue_planning is not None
+        paused_at = perf_counter()
+        try:
+            return continue_planning()
+        finally:
+            started_at += perf_counter() - paused_at
+
     natural_capacity = _placement_capacity(
         level,
-        cells=tuple(sorted(level.buildable_cells, key=_cell_key)),
+        cells=tuple(sorted(searchable_buildable_cells(level), key=_cell_key)),
         kind_limits=_kind_limits(level),
     )
     placement_limit = active_limits.max_placements
     counters = _SearchCounters()
+
+    def record_planning_state(count: int) -> None:
+        counters.planning_states_visited = count
+
     solutions: list[SolverSolution] = []
     predicates = active_options.pruning_predicates
     connectivity_pruner = ConnectivityPruner()
     forced_pruner = ForcedPlacementPruner.for_level(level)
     candidates: Iterator[RailPlacement]
-    if (
+    if active_options.constructive_search:
+        candidates = _iter_planned_then_constructive_candidates(
+            level,
+            max_rails=active_limits.max_rails,
+            options=active_options,
+            counters=counters,
+            progress_observer=progress_observer,
+            stop_requested=stop_requested,
+            continuation=(
+                PlanningContinuation(resume_planning, on_state=record_planning_state)
+                if continue_planning is not None
+                else None
+            ),
+        )
+    elif (
         active_options.connectivity_pruning
         or active_options.forced_placements
         or active_options.heuristic_ordering
@@ -417,12 +499,28 @@ def solve(
         counters.events_emitted += replay.events_emitted
         counters.transposition_hits += replay.transposition_hits
         if replay.simulation is not None and replay.simulation.succeeded:
+            if active_options.solution_optimization:
+                placement, replay = _optimize_verified_placement(
+                    level,
+                    placement,
+                    replay,
+                    max_ticks=active_limits.max_ticks,
+                    use_transposition_cache=active_options.transposition_cache,
+                    predicates=predicates,
+                    counters=counters,
+                    progress_observer=progress_observer,
+                    stop_requested=stop_requested,
+                    placement_limit=placement_limit,
+                )
+            simulation = replay.simulation
+            assert simulation is not None
             _notify_progress(progress_observer, placement, CandidateOutcome.SUCCEEDED, counters)
             solution = SolverSolution(
                 placement=placement,
-                simulation=replay.simulation,
-                trace=replay.simulation.events,
+                simulation=simulation,
+                trace=simulation.events,
                 placements_considered=counters.placements_considered,
+                elapsed_seconds=perf_counter() - started_at,
             )
             solutions.append(solution)
             if solution_observer is not None:
@@ -441,6 +539,8 @@ def solve(
         status = SolverStatus.STOPPED
     elif solutions:
         status = SolverStatus.SOLVED
+    elif active_options.constructive_search and not active_options.constructive_fallback:
+        status = SolverStatus.LIMIT_REACHED
     else:
         status = SolverStatus.UNSOLVABLE
     if (
@@ -501,6 +601,8 @@ def _statistics(counters: _SearchCounters, started_at: float) -> SearchStats:
         runtime_states_visited=counters.runtime_states_visited,
         events_emitted=counters.events_emitted,
         maximum_rails_considered=counters.maximum_rails_considered,
+        partial_states_visited=counters.partial_states_visited,
+        planning_states_visited=counters.planning_states_visited,
         connectivity_branches_pruned=counters.connectivity_branches_pruned,
         connectivity_placements_pruned=counters.connectivity_placements_pruned,
         forced_cells=counters.forced_cells,
@@ -518,6 +620,7 @@ def _notify_progress(
     counters: _SearchCounters,
     *,
     open_cells: tuple[CellCoord, ...] = (),
+    target_rail_count: int | None = None,
 ) -> None:
     if observer is None:
         return
@@ -527,8 +630,11 @@ def _notify_progress(
             outcome=outcome,
             placements_considered=counters.placements_considered,
             simulations=counters.simulations,
+            partial_states_visited=counters.partial_states_visited,
+            planning_states_visited=counters.planning_states_visited,
             branches_pruned=counters.connectivity_branches_pruned,
             open_cells=open_cells,
+            target_rail_count=target_rail_count,
         )
     )
 
@@ -543,18 +649,28 @@ def _iter_optimized_candidates(
     stop_requested: SolverStopPredicate | None = None,
 ) -> Iterator[RailPlacement]:
     """Recursively extend the reachable rail frontier and report pruning."""
-    cells = tuple(sorted(level.buildable_cells, key=_cell_key))
     kind_limits = _kind_limits(level)
-    capacity = _placement_capacity(level, cells=cells, kind_limits=kind_limits)
+    initial_cells = tuple(sorted(searchable_buildable_cells(level), key=_cell_key))
+    capacity = _placement_capacity(level, cells=initial_cells, kind_limits=kind_limits)
     if max_rails is not None:
         capacity = min(capacity, max_rails)
+    cells = tuple(
+        sorted(
+            searchable_buildable_cells(level, maximum_rails=capacity),
+            key=_cell_key,
+        )
+    )
+    capacity = min(capacity, len(cells))
 
-    forced = forced_placement_cells(level) if options.forced_placements else frozenset()
-    minimum_rails = minimum_required_rails(level) if options.forced_placements else 0
+    forced = (
+        forced_placement_cells(level) & frozenset(cells)
+        if options.forced_placements
+        else frozenset()
+    )
+    minimum_rails = minimum_required_rails(level)
     counters.forced_cells = len(forced)
 
-    yield RailPlacement(level_id=level.id)
-    for rail_count in range(max(1, minimum_rails), capacity + 1):
+    for rail_count in range(capacity, minimum_rails - 1, -1):
         if _should_stop(stop_requested):
             return
         yield from _connected_placements_with_rail_count(
@@ -568,6 +684,270 @@ def _iter_optimized_candidates(
             progress_observer=progress_observer,
             stop_requested=stop_requested,
         )
+
+
+def _iter_constructive_candidates(
+    level: Level,
+    *,
+    max_rails: int | None,
+    options: SolverOptions,
+    counters: _SearchCounters,
+    progress_observer: SolverProgressObserver | None,
+    stop_requested: SolverStopPredicate | None = None,
+) -> Iterator[RailPlacement]:
+    """Grow goal-connected networks and emit them once all actors can arrive."""
+    kind_limits = _kind_limits(level)
+    initial_cells = tuple(sorted(searchable_buildable_cells(level), key=_cell_key))
+    capacity = _placement_capacity(level, cells=initial_cells, kind_limits=kind_limits)
+    if max_rails is not None:
+        capacity = min(capacity, max_rails)
+    cells = tuple(
+        sorted(
+            searchable_buildable_cells(level, maximum_rails=capacity),
+            key=_cell_key,
+        )
+    )
+    capacity = min(capacity, len(cells))
+
+    forced = (
+        forced_placement_cells(level) & frozenset(cells)
+        if options.forced_placements
+        else frozenset()
+    )
+    counters.forced_cells = len(forced)
+    yield from _connected_placements_with_rail_count(
+        level,
+        rail_count=capacity,
+        kind_limits=kind_limits,
+        forced_cells=forced,
+        connectivity_pruning=options.connectivity_pruning,
+        heuristic_ordering=options.heuristic_ordering,
+        counters=counters,
+        progress_observer=progress_observer,
+        stop_requested=stop_requested,
+        minimum_rails=minimum_required_rails(level),
+        stop_when_connected=True,
+    )
+
+
+def _iter_planned_then_constructive_candidates(
+    level: Level,
+    *,
+    max_rails: int | None,
+    options: SolverOptions,
+    counters: _SearchCounters,
+    progress_observer: SolverProgressObserver | None,
+    stop_requested: SolverStopPredicate | None = None,
+    continuation: PlanningContinuation | None = None,
+) -> Iterator[RailPlacement]:
+    """Try complete weighted route plans before the exhaustive fallback."""
+    yield from _iter_planned_candidates(
+        level,
+        max_rails=max_rails,
+        counters=counters,
+        stop_requested=stop_requested,
+        continuation=continuation,
+    )
+    if _should_stop(stop_requested):
+        return
+    if not options.constructive_fallback:
+        return
+    yield from _iter_constructive_candidates(
+        level,
+        max_rails=max_rails,
+        options=options,
+        counters=counters,
+        progress_observer=progress_observer,
+        stop_requested=stop_requested,
+    )
+
+
+def _iter_planned_candidates(
+    level: Level,
+    *,
+    max_rails: int | None,
+    counters: _SearchCounters,
+    stop_requested: SolverStopPredicate | None,
+    continuation: PlanningContinuation | None,
+) -> Iterator[RailPlacement]:
+    """Assign rail pieces only after a full weighted terminal network exists."""
+    kind_limits = _kind_limits(level)
+    initial_cells = tuple(sorted(searchable_buildable_cells(level), key=_cell_key))
+    capacity = _placement_capacity(level, cells=initial_cells, kind_limits=kind_limits)
+    if max_rails is not None:
+        capacity = min(capacity, max_rails)
+    cells = tuple(
+        sorted(
+            searchable_buildable_cells(level, maximum_rails=capacity),
+            key=_cell_key,
+        )
+    )
+    buildable_cells = frozenset(cells)
+    capacity = min(capacity, len(cells))
+    fixed_ports = _fixed_ports(level)
+    all_options = _rail_options(kind_limits)
+    actor_ids = tuple(requirement.actor_id for requirement in level.win_condition.required_arrivals)
+    priority_order = tuple(dict.fromkeys((*level.win_condition.arrival_order, *actor_ids)))
+    actor_orders = (
+        (priority_order, *(order for order in permutations(actor_ids) if order != priority_order))
+        if len(actor_ids) <= 5
+        else (priority_order, tuple(reversed(priority_order)))
+    )
+    seen_networks: set[tuple[tuple[int, int, str, str], ...]] = set()
+    seen_placements: set[tuple[tuple[int, int, str, str, str], ...]] = set()
+
+    @lru_cache(maxsize=None)
+    def compatible_options(
+        cell: CellCoord,
+        required_transitions: frozenset[tuple[Port, Port]],
+    ) -> tuple[_RailOption, ...]:
+        required_ports = frozenset(
+            port for transition in required_transitions for port in transition
+        )
+        return tuple(
+            option
+            for option in all_options
+            if frozenset(_rail_option_ports(option)) == required_ports
+            if _rail_option_fits_level(
+                cell,
+                option,
+                rail_capable_cells=level.rail_capable_cells,
+                fixed_ports=fixed_ports,
+            )
+            and all(
+                _rail_option_supports_transition(option, entry_port, exit_port)
+                for entry_port, exit_port in required_transitions
+            )
+        )
+
+    def transition_compatible(
+        cell: CellCoord,
+        required_transitions: frozenset[tuple[Port, Port]],
+    ) -> bool:
+        return bool(compatible_options(cell, required_transitions))
+
+    for actor_order in actor_orders:
+        if _should_stop(stop_requested):
+            return
+        plans = iter_planned_route_transitions(
+            level,
+            actor_order,
+            open_cells=buildable_cells,
+            transition_compatible=transition_compatible,
+            continuation=continuation,
+            stop_requested=stop_requested,
+            rail_capacity=capacity,
+        )
+        for planned, arrival_steps in plans:
+            if _should_stop(stop_requested):
+                return
+            steps_by_actor = dict(arrival_steps)
+            ordered_steps = tuple(
+                steps_by_actor[actor_id] for actor_id in level.win_condition.arrival_order
+            )
+            # Static route lengths predict arrival order only when devices
+            # cannot hold an actor or change its path. Replay checks timing.
+            if not (level.buttons or level.gates) and any(
+                earlier >= later
+                for earlier, later in zip(ordered_steps, ordered_steps[1:], strict=False)
+            ):
+                continue
+            network_signature = tuple(
+                (cell.row, cell.col, entry.value, exit_port.value)
+                for cell, entry, exit_port in planned
+            )
+            if network_signature in seen_networks:
+                continue
+            seen_networks.add(network_signature)
+            requirements_by_cell: dict[CellCoord, set[tuple[Port, Port]]] = {}
+            for cell, entry_port, exit_port in planned:
+                requirements_by_cell.setdefault(cell, set()).add((entry_port, exit_port))
+            if (
+                len(requirements_by_cell) > capacity
+                or not set(requirements_by_cell) <= buildable_cells
+            ):
+                continue
+
+            options_by_cell = {
+                cell: compatible_options(cell, frozenset(required_transitions))
+                for cell, required_transitions in requirements_by_cell.items()
+            }
+            ordered_cells = tuple(
+                sorted(
+                    requirements_by_cell,
+                    key=lambda cell: (len(options_by_cell[cell]), *_cell_key(cell)),
+                )
+            )
+            rails: list[PlacedRail] = []
+            used_by_kind: dict[RailPieceKind, int] = {}
+
+            def assign(index: int) -> Iterator[RailPlacement]:
+                if _should_stop(stop_requested):
+                    return
+                if index == len(ordered_cells):
+                    ordered_rails = tuple(sorted(rails, key=lambda rail: _cell_key(rail.cell)))
+                    signature = tuple(
+                        (
+                            rail.cell.row,
+                            rail.cell.col,
+                            rail.piece_kind.value,
+                            rail.orientation.value,
+                            rail.switch_output.value if rail.switch_output is not None else "",
+                        )
+                        for rail in ordered_rails
+                    )
+                    if signature in seen_placements:
+                        return
+                    seen_placements.add(signature)
+                    counters.partial_states_visited += 1
+                    yield RailPlacement(level_id=level.id, rails=ordered_rails)
+                    return
+
+                cell = ordered_cells[index]
+                for piece_kind, orientation, switch_output in options_by_cell[cell]:
+                    limit = kind_limits.get(piece_kind)
+                    if limit is not None and used_by_kind.get(piece_kind, 0) >= limit:
+                        continue
+                    rails.append(
+                        PlacedRail(
+                            cell=cell,
+                            piece_kind=piece_kind,
+                            orientation=orientation,
+                            switch_output=switch_output,
+                        )
+                    )
+                    used_by_kind[piece_kind] = used_by_kind.get(piece_kind, 0) + 1
+                    yield from assign(index + 1)
+                    used_by_kind[piece_kind] -= 1
+                    if used_by_kind[piece_kind] == 0:
+                        del used_by_kind[piece_kind]
+                    rails.pop()
+
+            yield from assign(0)
+
+
+def _rail_option_supports_transition(
+    option: _RailOption,
+    entry_port: Port,
+    exit_port: Port,
+) -> bool:
+    """Return whether one rail option supports a directed planned movement."""
+    piece_kind, orientation, switch_output = option
+    if piece_kind is RailPieceKind.SWITCH:
+        assert switch_output is not None
+        return (entry_port, exit_port) in {
+            (orientation, switch_output),
+            (switch_output, orientation),
+            (_opposite_port(switch_output), switch_output),
+        }
+    return any(
+        (entry_port, exit_port)
+        in {
+            (transition.entry_port, transition.exit_port),
+            (transition.exit_port, transition.entry_port),
+        }
+        for transition in rail_piece_transitions(piece_kind, orientation, switch_output)
+    )
 
 
 def _rail_options(
@@ -715,6 +1095,105 @@ def _replay_candidate(
     )
 
 
+def _optimize_verified_placement(
+    level: Level,
+    placement: RailPlacement,
+    replay: _ReplaySummary,
+    *,
+    max_ticks: int,
+    use_transposition_cache: bool,
+    predicates: tuple[PruningPredicate, ...],
+    counters: _SearchCounters,
+    progress_observer: SolverProgressObserver | None,
+    stop_requested: SolverStopPredicate | None,
+    placement_limit: int | None,
+) -> tuple[RailPlacement, _ReplaySummary]:
+    """Greedily remove rails while preserving simulator-verified success."""
+    best = placement
+    best_replay = replay
+    minimum_rails = minimum_required_rails(level)
+    forced_pruner = ForcedPlacementPruner.for_level(level)
+
+    while len(best.rails) > minimum_rails:
+        improved = False
+        removal_order = sorted(
+            best.rails,
+            key=lambda rail: _heuristic_cell_key(level, rail.cell),
+            reverse=True,
+        )
+        for removed in removal_order:
+            if _should_stop(stop_requested):
+                return best, best_replay
+            if placement_limit is not None and counters.placements_considered >= placement_limit:
+                return best, best_replay
+
+            trial = RailPlacement(
+                level_id=level.id,
+                rails=tuple(rail for rail in best.rails if rail != removed),
+            )
+            counters.placements_considered += 1
+            if forced_pruner.should_prune(level, trial):
+                counters.forced_placements_pruned += 1
+                _notify_progress(
+                    progress_observer,
+                    trial,
+                    CandidateOutcome.PRUNED,
+                    counters,
+                )
+                continue
+            if not arrivals_are_reachable(level, trial):
+                counters.connectivity_placements_pruned += 1
+                _notify_progress(
+                    progress_observer,
+                    trial,
+                    CandidateOutcome.PRUNED,
+                    counters,
+                )
+                continue
+            if any(predicate.should_prune(level, trial) for predicate in predicates):
+                counters.custom_placements_pruned += 1
+                _notify_progress(
+                    progress_observer,
+                    trial,
+                    CandidateOutcome.PRUNED,
+                    counters,
+                )
+                continue
+
+            trial_replay = _replay_candidate(
+                level,
+                trial,
+                max_ticks=max_ticks,
+                use_transposition_cache=use_transposition_cache,
+            )
+            counters.simulations += 1
+            counters.runtime_states_visited += trial_replay.runtime_states_visited
+            counters.events_emitted += trial_replay.events_emitted
+            counters.transposition_hits += trial_replay.transposition_hits
+            if trial_replay.simulation is None or not trial_replay.simulation.succeeded:
+                _notify_progress(
+                    progress_observer,
+                    trial,
+                    CandidateOutcome.FAILED,
+                    counters,
+                )
+                continue
+
+            best = trial
+            best_replay = trial_replay
+            improved = True
+            _notify_progress(
+                progress_observer,
+                best,
+                CandidateOutcome.SUCCEEDED,
+                counters,
+            )
+            break
+        if not improved:
+            break
+    return best, best_replay
+
+
 def _runtime_state_key(state: SimulationState) -> tuple[object, ...]:
     """Exclude tick and event numbering while retaining every semantic value."""
     return (
@@ -745,15 +1224,19 @@ def _connected_placements_with_rail_count(
     counters: _SearchCounters | None = None,
     progress_observer: SolverProgressObserver | None = None,
     stop_requested: SolverStopPredicate | None = None,
+    minimum_rails: int = 0,
+    stop_when_connected: bool = False,
 ) -> Iterator[RailPlacement]:
-    """Recursively build exactly ``rail_count`` rails from actor frontiers."""
+    """Recursively build a rail network from actor or goal frontiers."""
     rails: list[PlacedRail] = []
     used_by_kind: dict[RailPieceKind, int] = {}
     seen: set[tuple[tuple[int, int, str, str, str], ...]] = set()
-    buildable_cells = frozenset(level.buildable_cells)
-    rail_capable_cells = level.rail_capable_cells
+    all_buildable_cells = frozenset(level.buildable_cells)
+    buildable_cells = searchable_buildable_cells(level, maximum_rails=rail_count)
+    rail_capable_cells = level.rail_capable_cells - (all_buildable_cells - buildable_cells)
     fixed_ports = _fixed_ports(level)
     all_options = _rail_options(kind_limits)
+    completion_costs: dict[frozenset[CellCoord], int] = {}
 
     def visit() -> Iterator[RailPlacement]:
         if _should_stop(stop_requested):
@@ -772,18 +1255,51 @@ def _connected_placements_with_rail_count(
         if signature in seen:
             return
         seen.add(signature)
+        if counters is not None:
+            counters.partial_states_visited += 1
 
         partial = RailPlacement(level_id=level.id, rails=ordered_rails)
         remaining = rail_count - len(rails)
         occupied = frozenset(rail.cell for rail in rails)
         missing_forced = forced_cells - occupied
         unoccupied = buildable_cells - occupied
-        frontier = reachable_build_frontier(level, partial) if remaining else ()
+        if not remaining:
+            frontier = ()
+        elif stop_when_connected:
+            frontier = tuple(
+                item
+                for item in reachable_goal_frontier(level, partial)
+                if item[0] in buildable_cells
+            )
+        else:
+            frontier = tuple(
+                item
+                for item in reachable_build_frontier(level, partial)
+                if item[0] in buildable_cells
+            )
         frontier_cells = tuple(dict.fromkeys(cell for cell, _port in frontier))
+        target_rail_count = None if stop_when_connected else rail_count
+        if counters is not None:
+            _notify_progress(
+                progress_observer,
+                partial,
+                CandidateOutcome.EXPLORING,
+                counters,
+                open_cells=frontier_cells,
+                target_rail_count=target_rail_count,
+            )
 
         if len(missing_forced) > remaining:
             _report_pruned_branch(partial, frontier_cells)
             return
+        if stop_when_connected:
+            additional_rails = completion_costs.get(occupied)
+            if additional_rails is None:
+                additional_rails = minimum_additional_rails(level, occupied)
+                completion_costs[occupied] = additional_rails
+            if additional_rails > remaining:
+                _report_pruned_branch(partial, frontier_cells)
+                return
         open_cells = unoccupied if remaining else frozenset()
         if connectivity_pruning and not arrivals_are_reachable(
             level,
@@ -792,8 +1308,17 @@ def _connected_placements_with_rail_count(
         ):
             _report_pruned_branch(partial, frontier_cells)
             return
-        if remaining == 0:
+        if (
+            stop_when_connected
+            and len(rails) >= minimum_rails
+            and not missing_forced
+            and arrivals_are_reachable(level, partial)
+        ):
             yield partial
+            return
+        if remaining == 0:
+            if not stop_when_connected:
+                yield partial
             return
         if not frontier:
             _report_pruned_branch(partial, ())
@@ -866,6 +1391,7 @@ def _connected_placements_with_rail_count(
             CandidateOutcome.BRANCH_PRUNED,
             counters,
             open_cells=frontier_cells,
+            target_rail_count=None if stop_when_connected else rail_count,
         )
 
     yield from visit()
@@ -929,5 +1455,6 @@ __all__ = [
     "SolverStatus",
     "benchmark_search",
     "iter_placement_candidates",
+    "searchable_buildable_cells",
     "solve",
 ]

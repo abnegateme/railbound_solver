@@ -19,6 +19,15 @@ Python 3.14 application.
 - Do not trade away correctness, required verification, or essential context
   merely to reduce token usage.
 
+## Commit messages
+
+When asked to write a commit message:
+
+- Start with one general summary line.
+- Leave one blank line after the summary.
+- Follow with a bullet list of explanations.
+- Write the entire message in lowercase English.
+
 ## Development
 
 The user runs project verification from VS Code:
