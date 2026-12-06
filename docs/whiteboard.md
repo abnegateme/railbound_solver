@@ -126,14 +126,13 @@ switch only when a routed third edge is present.
 The wagon-number order is planned first and supplies an additional per-step
 weight: wagon 1 is biased toward the shortest arrival, and every later wagon is
 routed with a greater estimated travel length while still preferring the
-already built shared network. For levels without buttons, gates, or stations,
-strictly greater arrival lengths prevent two wagons from entering the goal on
-one tick.
-The graph planner also compares these static routes tick
-by tick and rejects same-cell occupancy, head-on edge swaps, and incorrect
-arrival order before expanding rail-piece variants. With dynamic devices and
-stations, replay decides collisions and arrival timing after gate delays and button
-presses are applied.
+already built shared network. With stations, the planner tracks which
+platforms each wagon has visited and estimates the shortest remaining route
+through the others. A capped best-first search falls back to complete
+iterative deepening if its route queue fills. Without gates, the planner
+accounts for two-tick station waits and rejects early arrivals and collisions
+as each route grows, including levels with buttons and channel switches.
+Replay still decides whether button presses put switches on the required route.
 
 The former recursive connected-placement search is available only through the
 explicit `constructive_fallback` solver option. The whiteboard leaves it off,

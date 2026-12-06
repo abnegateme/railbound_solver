@@ -1,7 +1,8 @@
 """Sound, deterministic pruning helpers for the placement search.
 
 The graph in this module is deliberately an over-approximation of dynamic
-behaviour.  Switches may use either output and gates are treated as open.  A
+behaviour. Channelled switches may use either output; fixed switches keep
+their selected output, and gates are treated as open. A
 failed reachability check is therefore safe to prune; a successful check only
 means that the simulator must still decide the candidate.
 """
@@ -92,10 +93,14 @@ type _TransitionCompatibility = Callable[
     [CellCoord, frozenset[tuple[Port, Port]]],
     bool,
 ]
+type _RouteTick = tuple[CellCoord, CellCoord, bool]
 
 _MAX_ROUTES_PER_ACTOR = 32
 _MAX_NETWORKS_PER_ACTOR_ORDER = 128
 PLANNING_STATES_PER_BATCH = 50_000
+_MAX_EXACT_STATION_TARGETS = 8
+_MAX_STATION_SUBSET_STATES = 100_000
+_MAX_STATION_FRONTIER = 50_000
 
 
 @dataclass(slots=True)
@@ -143,7 +148,7 @@ def reachable_build_frontier(
 ) -> tuple[tuple[CellCoord, Port], ...]:
     """Return unoccupied buildable entries reachable from actor starts.
 
-    Existing switches are traversed optimistically, as in reachability
+    Channelled switches are traversed optimistically, as in reachability
     pruning.  The returned frontier may therefore contain extra branches, but
     it cannot omit a rail used by a valid replay.
     """
@@ -301,7 +306,7 @@ def iter_planned_route_transitions(
     priority_rank = {actor_id: rank for rank, actor_id in enumerate(priority_order)}
     new_cell_cost = len(requirements) + 1
     ordered_actor_ids = tuple(actor_order)
-    static_timing = not (level.buttons or level.gates or level.stations)
+    predictable_timing = not level.gates
     yielded_networks = 0
     seen_networks: set[tuple[tuple[int, int, str, str], ...]] = set()
 
@@ -310,7 +315,8 @@ def iter_planned_route_transitions(
         shared_cells: frozenset[CellCoord],
         transitions: frozenset[tuple[CellCoord, Port, Port]],
         arrival_steps: dict[str, int],
-        routes_by_actor: dict[str, tuple[tuple[CellCoord, Port], ...]],
+        arrival_ticks: dict[str, int],
+        timelines_by_actor: dict[str, tuple[_RouteTick, ...]],
     ) -> Iterator[
         tuple[
             tuple[tuple[CellCoord, Port, Port], ...],
@@ -354,9 +360,19 @@ def iter_planned_route_transitions(
         step_cost = max(1, len(priority_order) - priority_rank.get(actor_id, len(priority_order)))
         actor_rank = priority_rank.get(actor_id)
         minimum_steps = -1
-        if static_timing and actor_rank is not None and actor_rank > 0:
+        if actor_rank is not None and actor_rank > 0 and predictable_timing:
             previous_actor_id = priority_order[actor_rank - 1]
-            minimum_steps = arrival_steps.get(previous_actor_id, -1)
+            previous_requirement = requirements.get(previous_actor_id)
+            if (
+                previous_requirement is not None
+                and previous_requirement.target_cell == requirement.target_cell
+            ):
+                minimum_steps = arrival_ticks.get(previous_actor_id, -1)
+        station_targets = frozenset(
+            _station_rail_cell(station)
+            for station in level.stations
+            if station.number == actor.number
+        )
         for route, route_transitions in _iter_weighted_routes(
             level,
             actor,
@@ -368,19 +384,17 @@ def iter_planned_route_transitions(
             step_cost=step_cost,
             new_cell_cost=new_cell_cost,
             minimum_steps=minimum_steps,
-            required_cells=frozenset(
-                _station_rail_cell(station)
-                for station in level.stations
-                if station.number == actor.number
-            ),
+            required_cells=station_targets,
+            previous_timelines=(tuple(timelines_by_actor.values()) if predictable_timing else ()),
             transition_compatible=transition_compatible,
             continuation=continuation,
             stop_requested=stop_requested,
             rail_capacity=rail_capacity,
         ):
-            if static_timing and any(
-                _routes_collide(route, previous_route)
-                for previous_route in routes_by_actor.values()
+            timeline = _route_timeline(route, station_targets)
+            if predictable_timing and any(
+                _timelines_collide(timeline, previous_timeline)
+                for previous_timeline in timelines_by_actor.values()
             ):
                 continue
             next_shared_cells = shared_cells | frozenset(
@@ -390,34 +404,70 @@ def iter_planned_route_transitions(
                 continue
             next_arrival_steps = dict(arrival_steps)
             next_arrival_steps[actor_id] = len(route) - 1
-            next_routes_by_actor = dict(routes_by_actor)
-            next_routes_by_actor[actor_id] = route
+            next_arrival_ticks = dict(arrival_ticks)
+            next_arrival_ticks[actor_id] = len(timeline)
+            next_timelines_by_actor = dict(timelines_by_actor)
+            next_timelines_by_actor[actor_id] = timeline
             yield from plan_actor(
                 actor_index + 1,
                 next_shared_cells,
                 transitions | route_transitions,
                 next_arrival_steps,
-                next_routes_by_actor,
+                next_arrival_ticks,
+                next_timelines_by_actor,
             )
 
-    yield from plan_actor(0, frozenset(), frozenset(), {}, {})
+    yield from plan_actor(0, frozenset(), frozenset(), {}, {}, {})
 
 
-def _routes_collide(
-    first: tuple[tuple[CellCoord, Port], ...],
-    second: tuple[tuple[CellCoord, Port], ...],
+def _route_timeline(
+    route: tuple[tuple[CellCoord, Port], ...],
+    station_targets: frozenset[CellCoord],
+) -> tuple[_RouteTick, ...]:
+    """Expand moves and deterministic two-tick station waits."""
+    timeline: list[_RouteTick] = []
+    start_cell = route[0][0]
+    if start_cell in station_targets:
+        timeline.extend(((start_cell, start_cell, False),) * 2)
+    for index in range(1, len(route)):
+        source_cell = route[index - 1][0]
+        target_cell = route[index][0]
+        timeline.append((source_cell, target_cell, True))
+        if index < len(route) - 1 and target_cell in station_targets:
+            timeline.extend(((target_cell, target_cell, False),) * 2)
+    return tuple(timeline)
+
+
+def _ticks_collide(first: _RouteTick, second: _RouteTick) -> bool:
+    """Match simulator move, wait, and head-on collision precedence."""
+    first_source, first_target, first_moves = first
+    second_source, second_target, second_moves = second
+    if first_moves and second_moves:
+        return first_target == second_target or (
+            first_source == second_target and first_target == second_source
+        )
+    if first_moves:
+        return first_target == second_source
+    if second_moves:
+        return second_target == first_source
+    return first_source == second_source
+
+
+def _timelines_collide(first: tuple[_RouteTick, ...], second: tuple[_RouteTick, ...]) -> bool:
+    """Reject physical conflicts while both actors are still active."""
+    return any(_ticks_collide(a, b) for a, b in zip(first, second, strict=False))
+
+
+def _actions_collide(
+    elapsed_ticks: int,
+    actions: tuple[_RouteTick, ...],
+    previous_timelines: tuple[tuple[_RouteTick, ...], ...],
 ) -> bool:
-    """Return whether two unit-speed routes collide before either arrives."""
-    shared_ticks = min(len(first), len(second))
-    for tick in range(1, shared_ticks):
-        first_previous = first[tick - 1][0]
-        first_cell = first[tick][0]
-        second_previous = second[tick - 1][0]
-        second_cell = second[tick][0]
-        if first_cell == second_cell:
-            return True
-        if first_previous == second_cell and first_cell == second_previous:
-            return True
+    """Check only the new move and waits in a route prefix."""
+    for tick, action in enumerate(actions, elapsed_ticks + 1):
+        for previous in previous_timelines:
+            if tick <= len(previous) and _ticks_collide(action, previous[tick - 1]):
+                return True
     return False
 
 
@@ -434,6 +484,7 @@ def _iter_weighted_routes(
     new_cell_cost: int,
     minimum_steps: int,
     required_cells: frozenset[CellCoord],
+    previous_timelines: tuple[tuple[_RouteTick, ...], ...],
     transition_compatible: _TransitionCompatibility | None,
     continuation: PlanningContinuation | None,
     stop_requested: Callable[[], bool] | None,
@@ -445,6 +496,27 @@ def _iter_weighted_routes(
     ]
 ]:
     """Yield least-cost simple port routes compatible with the shared graph."""
+    if level.stations:
+        yield from _iter_bounded_station_routes(
+            level,
+            actor,
+            requirement,
+            index,
+            buildable,
+            shared_cells,
+            shared_transitions,
+            step_cost=step_cost,
+            new_cell_cost=new_cell_cost,
+            minimum_arrival_tick=minimum_steps,
+            required_cells=required_cells,
+            previous_timelines=previous_timelines,
+            transition_compatible=transition_compatible,
+            continuation=continuation,
+            stop_requested=stop_requested,
+            rail_capacity=rail_capacity,
+        )
+        return
+
     start = (actor.cell, _OPPOSITE_PORT[Port(actor.direction)])
     sequence = count()
     queue: list[
@@ -568,6 +640,328 @@ def _iter_weighted_routes(
             )
 
 
+@dataclass(frozen=True, slots=True)
+class _BoundedRouteState:
+    """One depth-first route prefix with its exact rail and tick costs."""
+
+    distance: int
+    ticks: int
+    state: tuple[CellCoord, Port]
+    route: tuple[tuple[CellCoord, Port], ...]
+    transitions: frozenset[tuple[CellCoord, Port, Port]]
+    new_cells: frozenset[CellCoord]
+    required_mask: int
+    button_mask: int
+    visited_states: frozenset[tuple[CellCoord, Port, int, int]]
+
+
+def _station_route_step_bounds(
+    level: Level,
+    index: _TraversalIndex,
+    requirement: ArrivalRequirement,
+    required_bits: dict[CellCoord, int],
+) -> tuple[dict[tuple[tuple[CellCoord, Port], int], int], bool]:
+    """Find optimistic steps through remaining stations and the oriented goal."""
+    # The exact subset graph is small for ordinary station puzzles. Larger
+    # levels still get a goal-distance bound without exponential preprocessing.
+    optimistic_states = sum(len(ports) for ports in index.accepted_ports.values())
+    track_subset = (
+        len(required_bits) <= _MAX_EXACT_STATION_TARGETS
+        and optimistic_states * (1 << len(required_bits)) <= _MAX_STATION_SUBSET_STATES
+    )
+    active_bits = required_bits if track_subset else {}
+    full_mask = sum(active_bits.values())
+    reverse_edges: dict[tuple[CellCoord, Port], list[tuple[CellCoord, Port]]] = {}
+    for cell, ports in index.accepted_ports.items():
+        for port in ports:
+            state = (cell, port)
+            for successor in _successors(level, state, index):
+                reverse_edges.setdefault(successor, []).append(state)
+
+    goal_ports = (
+        (requirement.entry_port,)
+        if requirement.entry_port is not None
+        else index.accepted_ports.get(requirement.target_cell, frozenset())
+    )
+    distances: dict[tuple[tuple[CellCoord, Port], int], int] = {}
+    queue: deque[tuple[tuple[CellCoord, Port], int]] = deque()
+    for port in goal_ports:
+        key = ((requirement.target_cell, port), full_mask)
+        distances[key] = 0
+        queue.append(key)
+
+    while queue:
+        state, mask = queue.popleft()
+        distance = distances[(state, mask)] + 1
+        current_bit = active_bits.get(state[0], 0)
+        predecessor_masks = (
+            (mask, mask & ~current_bit) if current_bit and mask & current_bit else (mask,)
+        )
+        for predecessor in reverse_edges.get(state, ()):
+            predecessor_bit = active_bits.get(predecessor[0], 0)
+            for previous_mask in predecessor_masks:
+                if predecessor_bit and not previous_mask & predecessor_bit:
+                    continue
+                key = (predecessor, previous_mask)
+                if key in distances:
+                    continue
+                distances[key] = distance
+                queue.append(key)
+    return distances, track_subset
+
+
+def _iter_bounded_station_routes(
+    level: Level,
+    actor: Actor,
+    requirement: ArrivalRequirement,
+    index: _TraversalIndex,
+    buildable: frozenset[CellCoord],
+    shared_cells: frozenset[CellCoord],
+    shared_transitions: frozenset[tuple[CellCoord, Port, Port]],
+    *,
+    step_cost: int,
+    new_cell_cost: int,
+    minimum_arrival_tick: int,
+    required_cells: frozenset[CellCoord],
+    previous_timelines: tuple[tuple[_RouteTick, ...], ...],
+    transition_compatible: _TransitionCompatibility | None,
+    continuation: PlanningContinuation | None,
+    stop_requested: Callable[[], bool] | None,
+    rail_capacity: int | None,
+) -> Iterator[
+    tuple[
+        tuple[tuple[CellCoord, Port], ...],
+        frozenset[tuple[CellCoord, Port, Port]],
+    ]
+]:
+    """Search station routes by cost with bounded memory and an admissible bound."""
+    start = (actor.cell, _OPPOSITE_PORT[Port(actor.direction)])
+    required_bits = {
+        cell: 1 << bit_index
+        for bit_index, cell in enumerate(
+            sorted(required_cells, key=lambda cell: (cell.row, cell.col))
+        )
+    }
+    full_mask = sum(required_bits.values())
+    button_channels = {
+        channel: 1 << index
+        for index, channel in enumerate(sorted({button.channel for button in level.buttons}))
+    }
+    button_bits = {button.cell: button_channels[button.channel] for button in level.buttons}
+    distances, track_subset = _station_route_step_bounds(level, index, requirement, required_bits)
+    terminals = {actor.cell, requirement.target_cell, *required_cells}
+    minimum_new_rails = 0
+    if len(terminals) <= 7 and len(buildable) <= 256:
+        existing = {
+            *(track.cell for track in level.fixed_tracks),
+            *(switch.cell for switch in level.switches),
+            *(endpoint.cell for endpoint in level.tunnel_endpoints),
+        }
+        neighbours = _cell_neighbours(level, frozenset((*buildable, *existing)))
+        minimum_new_rails = _minimum_connected_buildable_cells(
+            terminals, neighbours, buildable - shared_cells
+        )
+    initial_mask = required_bits.get(actor.cell, 0)
+    initial = _BoundedRouteState(
+        distance=0,
+        ticks=2 if actor.cell in required_cells else 0,
+        state=start,
+        route=(start,),
+        transitions=frozenset(),
+        new_cells=frozenset(),
+        required_mask=initial_mask,
+        button_mask=0,
+        visited_states=frozenset({(*start, initial_mask, 0)}),
+    )
+
+    def estimate(node: _BoundedRouteState) -> int | None:
+        mask = node.required_mask if track_subset else 0
+        remaining_steps = distances.get((node.state, mask))
+        if remaining_steps is None:
+            return None
+        if minimum_arrival_tick >= 0:
+            visited_states = set(node.route)
+            possible_station_waits = 2 * sum(
+                (cell, port) not in visited_states
+                for cell in required_cells
+                for port in index.accepted_ports.get(cell, frozenset())
+            )
+            remaining_steps = max(
+                remaining_steps,
+                minimum_arrival_tick + 1 - node.ticks - possible_station_waits,
+            )
+        required_new = sum(
+            cell in buildable and cell not in shared_cells and cell not in node.new_cells
+            for cell, bit in required_bits.items()
+            if not node.required_mask & bit
+        )
+        remaining_new = max(required_new, minimum_new_rails - len(node.new_cells))
+        if (
+            rail_capacity is not None
+            and len(shared_cells) + len(node.new_cells) + remaining_new > rail_capacity
+        ):
+            return None
+        return node.distance + step_cost * remaining_steps + new_cell_cost * remaining_new
+
+    def expand(node: _BoundedRouteState) -> list[_BoundedRouteState]:
+        """Extend one route without retaining sibling search trees."""
+        cell, entry_port = node.state
+        children: list[_BoundedRouteState] = []
+        for successor in _successors(level, node.state, index):
+            successor_cell, successor_port = successor
+            next_required_mask = node.required_mask | required_bits.get(successor_cell, 0)
+            next_button_mask = node.button_mask ^ button_bits.get(successor_cell, 0)
+            visit_key = (successor_cell, successor_port, next_required_mask, next_button_mask)
+            if visit_key in node.visited_states:
+                continue
+            next_transitions = node.transitions
+            if cell in buildable:
+                exit_port = _OPPOSITE_PORT[successor_port]
+                next_transitions = node.transitions | {(cell, entry_port, exit_port)}
+                combined = shared_transitions | next_transitions
+                used_ports = {
+                    port
+                    for transition_cell, transition_entry, transition_exit in combined
+                    if transition_cell == cell
+                    for port in (transition_entry, transition_exit)
+                }
+                if len(used_ports) > 3:
+                    continue
+                cell_transitions = frozenset(
+                    (transition_entry, transition_exit)
+                    for transition_cell, transition_entry, transition_exit in combined
+                    if transition_cell == cell
+                )
+                if transition_compatible is not None and not transition_compatible(
+                    cell, cell_transitions
+                ):
+                    continue
+            is_new_cell = (
+                successor_cell in buildable
+                and successor_cell not in shared_cells
+                and successor_cell not in node.new_cells
+            )
+            if (
+                is_new_cell
+                and rail_capacity is not None
+                and len(shared_cells) + len(node.new_cells) >= rail_capacity
+            ):
+                continue
+            next_new_cells = (
+                node.new_cells | frozenset((successor_cell,)) if is_new_cell else node.new_cells
+            )
+            station_waits = (
+                2
+                if successor_cell in required_cells
+                and not (
+                    successor_cell == requirement.target_cell
+                    and (requirement.entry_port is None or successor_port is requirement.entry_port)
+                )
+                else 0
+            )
+            actions = ((cell, successor_cell, True),) + (
+                (successor_cell, successor_cell, False),
+            ) * station_waits
+            if _actions_collide(node.ticks, actions, previous_timelines):
+                continue
+            child = _BoundedRouteState(
+                distance=node.distance + step_cost + (new_cell_cost if is_new_cell else 0),
+                ticks=node.ticks + len(actions),
+                state=successor,
+                route=(*node.route, successor),
+                transitions=next_transitions,
+                new_cells=next_new_cells,
+                required_mask=next_required_mask,
+                button_mask=next_button_mask,
+                visited_states=node.visited_states | {visit_key},
+            )
+            children.append(child)
+        return children
+
+    initial_waits = ((actor.cell, actor.cell, False),) * 2 if actor.cell in required_cells else ()
+    if _actions_collide(0, initial_waits, previous_timelines):
+        return
+    initial_bound = estimate(initial)
+    if initial_bound is None:
+        return
+
+    def complete(node: _BoundedRouteState) -> bool:
+        cell, entry_port = node.state
+        return (
+            cell == requirement.target_cell
+            and (requirement.entry_port is None or entry_port is requirement.entry_port)
+            and node.required_mask == full_mask
+            and node.ticks > minimum_arrival_tick
+        )
+
+    sequence = count()
+    frontier = [(initial_bound, 0, next(sequence), initial)]
+    yielded_signatures: set[tuple[tuple[CellCoord, Port], ...]] = set()
+    yielded_routes = 0
+    while frontier:
+        if stop_requested is not None and stop_requested():
+            return
+        if continuation is not None and not continuation.before_state():
+            return
+        _score, _depth, _sequence, node = heappop(frontier)
+        if complete(node):
+            if node.route not in yielded_signatures:
+                yielded_signatures.add(node.route)
+                yield node.route, node.transitions
+                yielded_routes += 1
+                if continuation is None and yielded_routes >= _MAX_ROUTES_PER_ACTOR:
+                    return
+            if len(yielded_signatures) >= _MAX_STATION_FRONTIER:
+                break
+            continue
+        for child in expand(node):
+            child_score = estimate(child)
+            if child_score is not None:
+                heappush(frontier, (child_score, -child.distance, next(sequence), child))
+        if len(frontier) > _MAX_STATION_FRONTIER:
+            break
+    else:
+        return
+    frontier.clear()
+
+    threshold = initial_bound
+    previous_threshold = -1
+    while True:
+        next_threshold: int | None = None
+        stack = [initial]
+        while stack:
+            if stop_requested is not None and stop_requested():
+                return
+            if continuation is not None and not continuation.before_state():
+                return
+            node = stack.pop()
+            score = estimate(node)
+            if score is None:
+                continue
+            if score > threshold:
+                next_threshold = score if next_threshold is None else min(next_threshold, score)
+                continue
+            if complete(node):
+                if node.distance > previous_threshold and node.route not in yielded_signatures:
+                    yield node.route, node.transitions
+                    yielded_routes += 1
+                    if continuation is None and yielded_routes >= _MAX_ROUTES_PER_ACTOR:
+                        return
+                continue
+
+            children = [
+                (child_score, child)
+                for child in expand(node)
+                if (child_score := estimate(child)) is not None
+            ]
+            children.sort(key=lambda entry: entry[0], reverse=True)
+            stack.extend(child for _, child in children)
+        if next_threshold is None:
+            return
+        previous_threshold = threshold
+        threshold = next_threshold
+
+
 def _station_rail_cell(station: Station) -> CellCoord:
     """Return the rail cell pointed to by a station."""
     row_delta, col_delta = _PORT_OFFSETS[station.direction]
@@ -655,8 +1049,9 @@ def searchable_buildable_cells(
 ) -> frozenset[CellCoord]:
     """Return cells usable by a start-to-goal graph within the rail budget.
 
-    Unassigned cells may connect any two distinct ports, switches may use any
-    branch, and gates are treated as open.  Fixed rail ports, oriented arrival
+    Unassigned cells may connect any two distinct ports, channelled switches
+    may use either output, and gates are treated as open. Fixed switch
+    routing, rail ports, and oriented arrival
     entries, obstacles, exclusions, and tunnel transfers remain authoritative.
     A cell must be reachable from a required actor and able to reach that
     actor's goal.  When ``maximum_rails`` is supplied, a node-weighted Steiner
@@ -796,13 +1191,21 @@ def _build_traversal_index(
         for entry_port in _PORTS:
             exits[(cell, entry_port)] = tuple(port for port in _PORTS if port is not entry_port)
 
+    button_channels = {button.channel for button in level.buttons}
     for switch in level.switches:
         ports = (switch.entry_port, *switch.output_ports)
         accepted[switch.cell] = set(ports)
-        for entry_port in ports:
-            exits[(switch.cell, entry_port)] = tuple(
-                exit_port for exit_port in ports if exit_port is not entry_port
-            )
+        if switch.channel not in button_channels:
+            selected = switch.initial_output
+            other = _OPPOSITE_PORT[selected]
+            exits[(switch.cell, switch.entry_port)] = (selected,)
+            exits[(switch.cell, selected)] = (switch.entry_port,)
+            exits[(switch.cell, other)] = (selected,)
+        else:
+            for entry_port in ports:
+                exits[(switch.cell, entry_port)] = tuple(
+                    exit_port for exit_port in ports if exit_port is not entry_port
+                )
 
     endpoints_by_pair: dict[str, list[TunnelEndpoint]] = {}
     for endpoint in level.tunnel_endpoints:

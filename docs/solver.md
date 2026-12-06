@@ -71,11 +71,12 @@ in a route. It also rejects every rail orientation with a port facing outside
 the grid or into an obstacle.
 The rear port beneath an actor already standing at the edge is only a virtual
 initial entry and is exempt; the actor's first movement must point in bounds.
-Route history is tracked by `(cell, entry port)`, not by cell alone. The fixed
-rail under a wagon belongs to the topology layer while the wagon occupies the
-dynamic simulation layer, so another wagon—or the same wagon after a loop—may
-traverse that rail after it has been vacated. Re-entering the identical port
-state remains forbidden because it would only repeat a static cycle.
+Route history is tracked by cell, entry port, required station visits, and
+button-toggle parity. The fixed rail under a wagon belongs to the topology
+layer while the wagon occupies the dynamic simulation layer, so another
+wagon—or the same wagon after a loop—may traverse that rail after it has been
+vacated. Returning to the same entry after visiting a station or pressing a
+button remains available; repeating an unchanged route state is pruned.
 Interactive formalization exposes the observed straight, curved, and
 three-port switch rails. A switch candidate has one perpendicular branch and
 two mutually opposite main-line ports. The branch connects bidirectionally to
@@ -115,18 +116,20 @@ only merges toward the selected output. This is the same rule used at runtime.
 Movement edges also carry an arrival-priority weight derived from
 `arrival_order`: earlier wagons pay a larger per-step cost and therefore prefer
 shorter paths, while later wagons are biased toward reusing the common network.
-Without buttons or gates, each later wagon must have a greater estimated
-travel length, and pairwise route timing rejects same-cell occupancy and
-head-on edge swaps before rail-piece assignment. With dynamic devices, these
-checks are deferred to replay because gate delays can change the timing. The
-simulator decides actual collisions and arrival order. Before routing, cells
-must be reachable from a required wagon and able to reach that wagon's
-oriented goal. A second, node-weighted Steiner bound asks
+Without gates, a planned route has a predictable arrival tick even when
+buttons toggle switches. Station stops add two ticks each. Consecutive wagons
+sharing a goal are planned for later arrival ticks, and moves or waits that
+would collide with previously planned wagons are rejected while a route grows.
+Replay still decides whether the actual switch states permit that route. Gate
+delays remain simulator-authoritative. Before routing, cells must be reachable
+from a required wagon and able to reach that wagon's oriented goal. A second,
+node-weighted Steiner bound asks
 whether a connected graph containing the candidate cell, every wagon start,
 and the shared goal can still fit the available rail budget. Cells failing
 either test are never presented to the route planner. Unassigned cells and
-switches are treated permissively, while fixed topology, blocked cells, manual
-exclusions, oriented goal entries, and tunnel links remain authoritative.
+button-controlled switches are treated permissively. Fixed switches use their
+selected output; blocked cells, manual exclusions, oriented goal entries, and
+tunnel links remain authoritative.
 This restriction preserves every minimum solution: each rail used by a replay
 is reachable from a start before its first traversal, while a disconnected
 unused rail can be removed to produce a smaller equivalent placement.
@@ -134,12 +137,22 @@ unused rail can be removed to produce a smaller equivalent placement.
 The recursive connected-graph search is retained only as an explicit
 `SolverOptions(constructive_fallback=True)` diagnostic fallback; it is disabled
 by default so failure of the weighted planner cannot silently turn into a
-multi-million-state placement enumeration. The whiteboard passes
-`continue_planning` to `solve()`: after every 50,000 route-state expansions
-the worker waits for **Continue search**, then resumes from the same route queue.
-The planner rejects a partial route as soon as its distinct rail cells exceed
-the budget. It counts the move onto a tunnel mouth separately from the next
-tick's transfer. Waiting time is excluded from reported search time.
+multi-million-state placement enumeration. For station levels, the planner
+tracks visited platforms and computes an optimistic shortest remaining route
+through all unvisited platforms to the oriented goal. A best-first queue is
+capped at 50,000 partial routes; if it fills, complete iterative deepening
+continues the search without an unbounded frontier. Up to eight distinct
+platform cells receive an exact subset bound on the optimistic port graph when
+that graph fits a fixed size cap. Larger cases use a goal-distance bound to
+keep preprocessing bounded.
+The rail budget also reserves room for unvisited buildable platforms.
+The whiteboard passes `continue_planning` to `solve()`: after every 50,000
+route-state expansions the worker waits for **Continue search**, then resumes
+the current search. Iterative deepening may revisit prefixes, so the state
+count includes those expansions. The planner rejects a partial route as soon
+as its distinct rail cells exceed the budget. It counts the move onto a tunnel
+mouth separately from the next tick's transfer. Waiting time is excluded from
+reported search time.
 The interactive session additionally uses forced buildable cells, optimistic
 port-connectivity pruning, canonical rail rotations, deterministic heuristic
 ordering, and a per-placement runtime-state cache. These optimizations can
