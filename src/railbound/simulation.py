@@ -1,10 +1,11 @@
 """Deterministic replay for static rails and observed dynamic devices.
 
 M7 keeps the semantic level immutable and stores mutable switch and gate
-values only in :class:`SimulationState`.  Every tick reads one state snapshot:
-movement uses the gate and switch values at the start of the tick, then button
-effects update matching devices for the *next* tick.  Tunnels transfer an
-actor to their paired endpoint's exit in the same movement tick.
+values only in :class:`SimulationState`. A wagon selects its switch exit when
+it enters the cell and keeps that exit if a button later toggles the switch.
+Every tick reads one gate-state snapshot, then button effects update matching
+devices for the next tick. Tunnels transfer an actor to their paired
+endpoint's exit in the same movement tick.
 """
 
 from __future__ import annotations
@@ -86,12 +87,13 @@ class EventKind(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ActorState:
-    """One actor's immutable runtime position and travel direction."""
+    """One actor's position, direction, and exit selected on switch entry."""
 
     actor_id: str
     cell: CellCoord
     direction: Direction
     status: ActorStatus = ActorStatus.ACTIVE
+    locked_switch_exit: Port | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +321,18 @@ def initial_state(
                     actor_id=actor.id,
                     cell=actor.cell,
                     direction=actor.direction,
+                    locked_switch_exit=next(
+                        (
+                            _switch_exit_port(
+                                switch,
+                                _OPPOSITE_PORT[Port(actor.direction)],
+                                switch.initial_output,
+                            )
+                            for switch in switches
+                            if switch.cell == actor.cell
+                        ),
+                        None,
+                    ),
                 )
                 for actor in level.actors
             ),
@@ -504,6 +518,7 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
                 )
             )
 
+    entry_switch_outputs = switch_outputs.copy()
     button_events = _button_events(intents, move_events, state, board, tick, events)
     _apply_button_effects(
         button_events,
@@ -534,6 +549,7 @@ def step(state: SimulationState, board: CompiledBoard) -> StepResult:
         intents,
         arrivals,
         switch_outputs=switch_outputs,
+        entry_switch_outputs=entry_switch_outputs,
         gate_statuses=gate_statuses,
         tick=tick,
         emitted_event_count=len(events),
@@ -576,6 +592,12 @@ def _validate_runtime_state(state: SimulationState, board: CompiledBoard) -> Non
         raise ValueError("simulation gate states do not match board gates")
     switches_by_id = {switch.id: switch for switch in board.switches}
     for actor in state.actors:
+        switch = _switch_at(actor.cell, board)
+        if actor.locked_switch_exit is not None and (
+            switch is None
+            or actor.locked_switch_exit not in (switch.entry_port, *switch.output_ports)
+        ):
+            raise ValueError("actor has an unavailable locked switch exit")
         if actor.actor_id in state.station_wait_actor_ids and not _matching_stations(
             board, actor.actor_id, actor.cell
         ):
@@ -599,7 +621,11 @@ def _movement_intent(
     if starting_tunnel is not None and entry_port == starting_tunnel.entry_port:
         return _through_tunnel(actor, starting_tunnel, board, gate_statuses)
 
-    exit_port = _internal_exit_port(actor.cell, entry_port, board, switch_outputs)
+    exit_port = (
+        actor.locked_switch_exit
+        if _switch_at(actor.cell, board) is not None
+        else _internal_exit_port(actor.cell, entry_port, board, switch_outputs)
+    )
     if exit_port is None or exit_port == entry_port:
         return SimulationFailure(
             reason=FailureReason.DERAILMENT,
@@ -639,16 +665,20 @@ def _internal_exit_port(
     """Follow a dynamic switch or static rail transition inside one cell."""
     switch = _switch_at(cell, board)
     if switch is not None:
-        selected_output = switch_outputs[switch.id]
-        if entry_port == switch.entry_port:
-            return selected_output
-        if entry_port == selected_output:
-            return switch.entry_port
-        if entry_port in switch.output_ports:
-            return selected_output
-        return None
+        return _switch_exit_port(switch, entry_port, switch_outputs[switch.id])
     exit_node = board.transition(PortNode(cell, entry_port))
     return None if exit_node is None else exit_node.port
+
+
+def _switch_exit_port(switch: Switch, entry_port: Port, selected_output: Port) -> Port | None:
+    """Choose the exit when an actor enters a switch."""
+    if entry_port == switch.entry_port:
+        return selected_output
+    if entry_port == selected_output:
+        return switch.entry_port
+    if entry_port in switch.output_ports:
+        return selected_output
+    return None
 
 
 def _through_tunnel(
@@ -770,7 +800,7 @@ def _tunnel_peer(endpoint: TunnelEndpoint, board: CompiledBoard) -> TunnelEndpoi
 def _collision_failure(
     intents: list[_MoveIntent], waits: list[_WaitIntent]
 ) -> SimulationFailure | None:
-    """Return a deterministic collision for moving and waiting actors."""
+    """Check occupied cells and tunnel-exit edges for collisions."""
     by_target: dict[CellCoord, list[_MoveIntent]] = {}
     for intent in intents:
         by_target.setdefault(intent.target_cell, []).append(intent)
@@ -808,6 +838,33 @@ def _collision_failure(
                     reason=FailureReason.COLLISION,
                     actor_ids=(actor_id, other_id),
                     source_cell=min((intent.source_cell, other.source_cell), key=_cell_key),
+                )
+
+    for intent in intents:
+        transit = intent.tunnel_transit
+        if transit is None:
+            continue
+        exit_cell = transit.exit_endpoint.cell
+        for other in intents:
+            if (
+                other.actor_id != intent.actor_id
+                and other.source_cell == intent.target_cell
+                and other.target_cell == exit_cell
+            ):
+                return SimulationFailure(
+                    reason=FailureReason.COLLISION,
+                    actor_ids=tuple(sorted((intent.actor_id, other.actor_id))),
+                    source_cell=intent.target_cell,
+                    target_cell=exit_cell,
+                    device_ids=(transit.exit_endpoint.id,),
+                )
+        for wait in waits:
+            if wait.source_cell == exit_cell:
+                return SimulationFailure(
+                    reason=FailureReason.COLLISION,
+                    actor_ids=tuple(sorted((intent.actor_id, wait.actor_id))),
+                    target_cell=exit_cell,
+                    device_ids=(transit.exit_endpoint.id,),
                 )
 
     by_tunnel_pair: dict[str, list[_MoveIntent]] = {}
@@ -940,6 +997,7 @@ def _updated_state(
     arrivals: list[_MoveIntent],
     *,
     switch_outputs: dict[str, Port],
+    entry_switch_outputs: dict[str, Port],
     gate_statuses: dict[str, GateStatus],
     tick: int,
     emitted_event_count: int,
@@ -964,12 +1022,23 @@ def _updated_state(
                 cell=intent.target_cell,
                 direction=intent.direction,
                 status=status,
+                locked_switch_exit=(
+                    _internal_exit_port(
+                        intent.target_cell,
+                        intent.entry_port,
+                        board,
+                        entry_switch_outputs,
+                    )
+                    if _switch_at(intent.target_cell, board) is not None
+                    else None
+                ),
             )
         )
     station_visits = {
         (intent.actor_id, station.id)
         for intent in intents
         for station in _matching_stations(board, intent.actor_id, intent.target_cell)
+        if station.id not in state.visited_station_ids
     }
     first_wait_ids = set(state.station_wait_actor_ids) - set(state.station_waited_once_actor_ids)
     station_wait_actor_ids = tuple(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -44,6 +44,8 @@ from railbound.topology import (
     PlacedRail,
     RailPieceKind,
     RailPlacement,
+    _compile_placed_rail,
+    _compile_placed_switch,
     compile_board,
     rail_piece_transitions,
 )
@@ -327,7 +329,8 @@ _PORT_OFFSETS: dict[Port, tuple[int, int]] = {
     Port.WEST: (0, -1),
 }
 type _RailOption = tuple[RailPieceKind, Port, Port | None]
-_JOINT_BOARD_CACHE_LIMIT = 128
+type _JointNode = tuple[RailPlacement, SimulationState, CompiledBoard]
+type _JointSignature = tuple[object, ...]
 
 
 @dataclass(slots=True)
@@ -557,8 +560,47 @@ def solve(
         counters.runtime_states_visited += replay.runtime_states_visited
         counters.events_emitted += replay.events_emitted
         counters.transposition_hits += replay.transposition_hits
-        if replay.simulation is not None and replay.simulation.succeeded:
+        if (
+            replay.simulation is not None
+            and replay.simulation.succeeded
+            and _placement_rails_connected(level, placement)
+        ):
             original = placement
+            capacity = (
+                natural_capacity
+                if active_limits.max_rails is None
+                else min(natural_capacity, active_limits.max_rails)
+            )
+            if (
+                active_options.retain_unoptimized_solution
+                and placement_limit is None
+                and len(placement.rails) < capacity
+            ):
+                padded = _pad_verified_placement(level, placement, capacity=capacity)
+                if len(padded.rails) == capacity:
+                    counters.placements_considered += 1
+                    counters.maximum_rails_considered = max(
+                        counters.maximum_rails_considered, len(padded.rails)
+                    )
+                    padded_replay = _replay_candidate(
+                        level,
+                        padded,
+                        max_ticks=active_limits.max_ticks,
+                        use_transposition_cache=active_options.transposition_cache,
+                    )
+                    counters.simulations += 1
+                    counters.runtime_states_visited += padded_replay.runtime_states_visited
+                    counters.events_emitted += padded_replay.events_emitted
+                    counters.transposition_hits += padded_replay.transposition_hits
+                    if (
+                        padded_replay.simulation is not None
+                        and padded_replay.simulation.succeeded
+                        and _placement_rails_connected(level, padded)
+                    ):
+                        _notify_progress(
+                            progress_observer, padded, CandidateOutcome.SUCCEEDED, counters
+                        )
+                        retain_verified(padded, padded_replay)
             if active_options.solution_optimization and active_options.retain_unoptimized_solution:
                 _notify_progress(progress_observer, placement, CandidateOutcome.SUCCEEDED, counters)
                 retain_verified(placement, replay)
@@ -792,6 +834,19 @@ def _has_stateful_devices(level: Level) -> bool:
     return bool(level.stations or level.buttons or level.gates)
 
 
+def _closed_gate_button_waypoints(level: Level) -> frozenset[CellCoord]:
+    """Prefer routes that open closed gates before exploring other routes."""
+    closed_channels = {gate.channel for gate in level.gates if gate.initial_state == "closed"}
+    return frozenset(
+        min(
+            (button.cell for button in level.buttons if button.channel == channel),
+            key=_cell_key,
+        )
+        for channel in closed_channels
+        if any(button.channel == channel for button in level.buttons)
+    )
+
+
 def _iter_planned_then_constructive_candidates(
     level: Level,
     *,
@@ -819,6 +874,30 @@ def _iter_planned_then_constructive_candidates(
 
             route_stop = route_budget_stop
 
+        preferred_waypoints = (
+            _closed_gate_button_waypoints(level)
+            if mode is SolverSearchMode.AUTO and stateful
+            else frozenset()
+        )
+        if preferred_waypoints:
+            assert continuation is not None
+            preferred_start = continuation.states_visited
+            preferred_budget = min(50_000, max(1, options.route_state_budget // 2))
+            first_actor_id = next(iter(level.win_condition.arrival_order), level.actors[0].id)
+
+            def preferred_stop() -> bool:
+                return (
+                    route_stop is not None and route_stop()
+                ) or continuation.states_visited - preferred_start >= preferred_budget
+
+            yield from _iter_planned_candidates(
+                level,
+                max_rails=max_rails,
+                counters=counters,
+                stop_requested=preferred_stop,
+                continuation=continuation,
+                preferred_waypoints_by_actor={first_actor_id: preferred_waypoints},
+            )
         yield from _iter_planned_candidates(
             level,
             max_rails=max_rails,
@@ -855,6 +934,52 @@ def _iter_planned_then_constructive_candidates(
     )
 
 
+def _reachable_rail_cells(level: Level, placement: RailPlacement) -> frozenset[CellCoord]:
+    """Follow physical rail ports and tunnel pairs from wagon starts."""
+    ports_by_cell = {track.cell: frozenset(track.ports) for track in level.fixed_tracks}
+    ports_by_cell.update(
+        (switch.cell, frozenset((switch.entry_port, *switch.output_ports)))
+        for switch in level.switches
+    )
+    ports_by_cell.update(
+        (endpoint.cell, frozenset((endpoint.entry_port,))) for endpoint in level.tunnel_endpoints
+    )
+    ports_by_cell.update(
+        (rail.cell, _rail_option_ports((rail.piece_kind, rail.orientation, rail.switch_output)))
+        for rail in placement.rails
+    )
+    tunnel_peers = {
+        endpoint.cell: other.cell
+        for endpoint in level.tunnel_endpoints
+        for other in level.tunnel_endpoints
+        if endpoint.pair_id == other.pair_id and endpoint.id != other.id
+    }
+    queue = deque(actor.cell for actor in level.actors)
+    reached = set(queue)
+    while queue:
+        cell = queue.popleft()
+        neighbours = []
+        peer = tunnel_peers.get(cell)
+        if peer is not None:
+            neighbours.append(peer)
+        for port in ports_by_cell.get(cell, frozenset()):
+            row_delta, col_delta = _PORT_OFFSETS[port]
+            adjacent = CellCoord(row=cell.row + row_delta, col=cell.col + col_delta)
+            if _opposite_port(port) in ports_by_cell.get(adjacent, frozenset()):
+                neighbours.append(adjacent)
+        for neighbour in neighbours:
+            if neighbour not in reached:
+                reached.add(neighbour)
+                queue.append(neighbour)
+    return frozenset(reached)
+
+
+def _placement_rails_connected(level: Level, placement: RailPlacement) -> bool:
+    """Reject unused rail islands disconnected from every wagon."""
+    reached = _reachable_rail_cells(level, placement)
+    return all(rail.cell in reached for rail in placement.rails)
+
+
 def _pad_joint_placement(
     level: Level,
     placement: RailPlacement,
@@ -863,34 +988,84 @@ def _pad_joint_placement(
     valid_options: dict[CellCoord, tuple[_RailOption, ...]],
     kind_limits: dict[RailPieceKind, int | None],
 ) -> RailPlacement:
-    """Keep one full-budget layout alongside its used-rail solution."""
+    """Extend a solution with rails connected to the wagon network."""
     rails = list(placement.rails)
     occupied = {rail.cell for rail in rails}
     used_by_kind = {kind: sum(rail.piece_kind is kind for rail in rails) for kind in kind_limits}
-    for cell in sorted(valid_options, key=_cell_key):
-        if len(rails) >= capacity:
-            break
-        if cell in occupied:
-            continue
-        for piece_kind, orientation, switch_output in valid_options[cell]:
-            limit = kind_limits[piece_kind]
-            if limit is not None and used_by_kind[piece_kind] >= limit:
+    while len(rails) < capacity:
+        added = False
+        for cell in sorted(valid_options, key=_cell_key):
+            if cell in occupied:
                 continue
-            rails.append(
-                PlacedRail(
+            for piece_kind, orientation, switch_output in valid_options[cell]:
+                limit = kind_limits[piece_kind]
+                if limit is not None and used_by_kind[piece_kind] >= limit:
+                    continue
+                rail = PlacedRail(
                     cell=cell,
                     piece_kind=piece_kind,
                     orientation=orientation,
                     switch_output=switch_output,
                 )
-            )
-            used_by_kind[piece_kind] += 1
-            occupied.add(cell)
+                trial = RailPlacement(level_id=level.id, rails=(*rails, rail))
+                if cell not in _reachable_rail_cells(level, trial):
+                    continue
+                rails.append(rail)
+                used_by_kind[piece_kind] += 1
+                occupied.add(cell)
+                added = True
+                break
+            if added:
+                break
+        if not added:
             break
     return RailPlacement(
         level_id=level.id,
         rails=tuple(sorted(rails, key=lambda rail: _cell_key(rail.cell))),
     )
+
+
+def _pad_verified_placement(
+    level: Level,
+    placement: RailPlacement,
+    *,
+    capacity: int,
+) -> RailPlacement:
+    """Build a connected full-budget extension for a later replay."""
+    kind_limits = _kind_limits(level)
+    fixed_ports = _fixed_ports(level)
+    all_options = _rail_options(kind_limits)
+    valid_options = {
+        cell: tuple(
+            option
+            for option in all_options
+            if _rail_option_fits_level(
+                cell,
+                option,
+                rail_capable_cells=level.rail_capable_cells,
+                fixed_ports=fixed_ports,
+            )
+        )
+        for cell in level.buildable_cells
+    }
+    return _pad_joint_placement(
+        level,
+        placement,
+        capacity=capacity,
+        valid_options=valid_options,
+        kind_limits=kind_limits,
+    )
+
+
+def _extend_joint_board(board: CompiledBoard, rail: PlacedRail) -> CompiledBoard:
+    """Extend the board fields used by simulation without rebuilding its graph."""
+    pieces = tuple(
+        sorted((*board.pieces, _compile_placed_rail(rail)), key=lambda piece: _cell_key(piece.cell))
+    )
+    switches = board.switches
+    if rail.piece_kind is RailPieceKind.SWITCH:
+        switches = (*switches, _compile_placed_switch(rail))
+    return replace(board, pieces=pieces, switches=switches)
 
 
 def _state_with_placed_switch(
@@ -960,33 +1135,20 @@ def _iter_joint_candidates(
     }
     initial_placement = RailPlacement(level_id=level.id)
     initial_board = compile_board(level, initial_placement)
-    stack: list[Iterator[tuple[RailPlacement, SimulationState]]] = [
-        iter(((initial_placement, initial_state(level, initial_board)),))
+    stack: list[tuple[Iterator[_JointNode], _JointSignature | None]] = [
+        (iter(((initial_placement, initial_state(level, initial_board), initial_board),)), None)
     ]
-    seen: OrderedDict[tuple[object, ...], int] = OrderedDict()
-    board_cache: OrderedDict[tuple[tuple[int, int, str, str, str], ...], CompiledBoard] = (
-        OrderedDict()
-    )
-
-    def board_for(placement: RailPlacement) -> CompiledBoard:
-        signature = _placement_key(placement)
-        board = board_cache.get(signature)
-        if board is not None:
-            board_cache.move_to_end(signature)
-            return board
-        board = compile_board(level, placement)
-        board_cache[signature] = board
-        if len(board_cache) > _JOINT_BOARD_CACHE_LIMIT:
-            board_cache.popitem(last=False)
-        return board
+    active: set[_JointSignature] = set()
+    seen: OrderedDict[_JointSignature, int] = OrderedDict()
 
     def extensions(
         placement: RailPlacement,
         state: SimulationState,
+        board: CompiledBoard,
         target: CellCoord,
         entry: Port,
         actor_id: str,
-    ) -> Iterator[tuple[RailPlacement, SimulationState]]:
+    ) -> Iterator[tuple[RailPlacement, SimulationState, CompiledBoard]]:
         if target not in buildable or len(placement.rails) >= capacity:
             return
         occupied = {rail.cell for rail in placement.rails}
@@ -1050,21 +1212,24 @@ def _iter_joint_candidates(
                 sorted((*placement.rails, rail), key=lambda item: _cell_key(item.cell))
             )
             next_placement = RailPlacement(level_id=level.id, rails=next_rails)
+            next_board = _extend_joint_board(board, rail)
             next_state = (
-                _state_with_placed_switch(state, board_for(next_placement), target)
+                _state_with_placed_switch(state, next_board, target)
                 if piece_kind is RailPieceKind.SWITCH
                 else state
             )
             counters.partial_states_visited += 1
-            yield next_placement, next_state
+            yield next_placement, next_state, next_board
 
     while stack:
         if _should_stop(stop_requested):
             return
         try:
-            placement, state = next(stack[-1])
+            placement, state, board = next(stack[-1][0])
         except StopIteration:
-            stack.pop()
+            _, owner = stack.pop()
+            if owner is not None:
+                active.remove(owner)
             continue
         if continuation is not None:
             if not continuation.before_state():
@@ -1072,6 +1237,9 @@ def _iter_joint_candidates(
         else:
             counters.planning_states_visited += 1
         signature = (_placement_key(placement), _runtime_state_key(state))
+        if signature in active:
+            counters.transposition_hits += 1
+            continue
         if options.transposition_cache:
             previous_tick = seen.get(signature)
             if previous_tick is not None and previous_tick <= state.tick:
@@ -1082,6 +1250,7 @@ def _iter_joint_candidates(
             seen.move_to_end(signature)
             if len(seen) > options.joint_cache_size:
                 seen.popitem(last=False)
+        active.add(signature)
         if counters.planning_states_visited % 256 == 1:
             _notify_progress(progress_observer, placement, CandidateOutcome.EXPLORING, counters)
         if state.status is SimulationStatus.SUCCESS:
@@ -1092,15 +1261,17 @@ def _iter_joint_candidates(
                 valid_options=valid_options,
                 kind_limits=kind_limits,
             )
-            if padded != placement:
+            if len(padded.rails) == capacity and padded != placement:
                 yield padded
             yield placement
+            active.remove(signature)
             continue
         if state.status is not SimulationStatus.RUNNING or state.tick >= max_ticks:
+            active.remove(signature)
             continue
-        result = step(state, board_for(placement))
+        result = step(state, board)
         if result.state.status is not SimulationStatus.FAILURE:
-            stack.append(iter(((placement, result.state),)))
+            stack.append((iter(((placement, result.state, board),)), signature))
             continue
         failure = result.state.failure
         if (
@@ -1109,14 +1280,19 @@ def _iter_joint_candidates(
             or failure.target_cell is None
             or failure.exit_port is None
         ):
+            active.remove(signature)
             continue
         stack.append(
-            extensions(
-                placement,
-                state,
-                failure.target_cell,
-                _opposite_port(failure.exit_port),
-                failure.actor_ids[0],
+            (
+                extensions(
+                    placement,
+                    state,
+                    board,
+                    failure.target_cell,
+                    _opposite_port(failure.exit_port),
+                    failure.actor_ids[0],
+                ),
+                signature,
             )
         )
 
@@ -1128,6 +1304,7 @@ def _iter_planned_candidates(
     counters: _SearchCounters,
     stop_requested: SolverStopPredicate | None,
     continuation: PlanningContinuation | None,
+    preferred_waypoints_by_actor: dict[str, frozenset[CellCoord]] | None = None,
 ) -> Iterator[RailPlacement]:
     """Assign rail pieces only after a full weighted terminal network exists."""
     kind_limits = _kind_limits(level)
@@ -1193,6 +1370,7 @@ def _iter_planned_candidates(
             actor_order,
             open_cells=buildable_cells,
             transition_compatible=transition_compatible,
+            required_waypoints_by_actor=preferred_waypoints_by_actor,
             continuation=continuation,
             stop_requested=stop_requested,
             rail_capacity=capacity,
@@ -1500,7 +1678,9 @@ def _optimize_verified_placement(
                     counters,
                 )
                 continue
-            if not arrivals_are_reachable(level, trial):
+            if not _placement_rails_connected(level, trial) or not arrivals_are_reachable(
+                level, trial
+            ):
                 counters.connectivity_placements_pruned += 1
                 _notify_progress(
                     progress_observer,
@@ -1579,6 +1759,7 @@ def _runtime_state_key(state: SimulationState) -> tuple[object, ...]:
                 actor.cell.col,
                 actor.direction,
                 actor.status,
+                actor.locked_switch_exit,
             )
             for actor in state.actors
         ),

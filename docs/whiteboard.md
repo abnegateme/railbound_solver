@@ -29,17 +29,20 @@ The editor provides a resizable sketch-style grid and a primitive palette:
 Two tunnel exits with the same letter connect their adjacent rails across the
 board. A wagon first moves onto the entrance mouth. On the next tick it
 crosses the tunnel and appears beside the paired mouth; the transfer itself
-takes one tick.
+takes one tick. A wagon travelling out of the paired mouth collides with one
+entering that mouth head-on in the same tick.
 The editor assigns the next matching letter automatically; the inspector can
 change the letter or track side. Solve requires exactly two exits per letter.
 
 A closed gate holds a wagon on the previous rail. A button pressed during a
-tick changes gate and channel-switch states for the next tick. The inspector
-lets you set two or three directions and the active junction connection for a
-button rail. Gates have two track sides. The channel switch uses three track
-sides and a selected initial route. All three devices use a channel from A to Z. At least one gate
-or channel switch must share every button channel before solving. The station
-inspector selects its wagon number and arrow direction. The number must match a
+tick changes gate and channel-switch states for the next tick. A wagon already
+entering a switch keeps the exit selected before that button press. The
+inspector lets you set two or three directions and the active junction
+connection for a button rail. Gates have two track sides. The channel switch
+uses three track sides and a selected initial route. All three devices use a
+channel from A to Z. At least one gate or channel switch must share every
+button channel before solving. The station inspector selects its wagon number
+and arrow direction. The number must match a
 wagon, and the arrow must point inside the board toward a rail-capable cell.
 A route reaching the goal without visiting each station assigned to its wagon
 fails.
@@ -139,9 +142,12 @@ planning a finite state budget and then explores all wagons in one exact
 simulation state. Rails are selected when an actor first needs to enter an
 empty cell. The shared state includes device selections, station waits,
 visited platforms, and arrival order. Both phases honor pause and stop; the
-joint phase uses a bounded cache to control memory and retains a full-budget
-layout when enough legal cells are available. The former recursive
-connected-placement search remains an explicit diagnostic fallback.
+route phase tracks button-toggle parity even on levels without stations and
+tries a route through a matching button first when a gate starts closed. The
+joint phase uses a bounded cache and per-path cycle detection to control
+memory and time. A successful placement also retains a verified full-budget
+layout when enough rails can be connected to the wagon network. The former
+recursive connected-placement search remains an explicit diagnostic fallback.
 
 A wagon and its starting rail occupy separate logical layers. The rail
 remains part of the permanent graph after the wagon moves, and routes may

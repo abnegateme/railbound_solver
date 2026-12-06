@@ -92,12 +92,19 @@ through different construction orders share one canonical signature.
 As soon as every required actor-to-goal route exists, the candidate is replayed
 without padding it to an exact rail-count layer. After a successful replay,
 rails are removed one at a time and a removal is retained only when the smaller
-placement still succeeds. The whiteboard keeps both the original and the
-reduced verified placements for selection with its solution controls.
+placement still succeeds. When the first verified layout uses less than
+the budget, the solver also replays a connected full-budget extension before
+retaining it. The whiteboard keeps the full and reduced verified placements
+for selection with its solution controls.
 Automatic search starts with a weighted route graph. Levels with stations,
 buttons, or gates give this phase 100,000 route states by default, then
 continue with joint search over one placement and the exact simulation state
 of every wagon.
+For initially closed gates, automatic search first reserves up to half of its
+route budget (at most 50,000 states) for routes where the first planned wagon
+visits a matching button. Other routes remain available afterward. Button
+route states include toggle parity, allowing a wagon to revisit a rail after
+changing a switch. Required button visits do not add station waiting ticks.
 Levels without these elements retain the route planner as their fast path.
 The route phase plans the declared arrival order first, then other
 wagon construction orders to expose different merge points. A buildable cell
@@ -121,11 +128,15 @@ Movement edges also carry an arrival-priority weight derived from
 `arrival_order`: earlier wagons pay a larger per-step cost and therefore prefer
 shorter paths, while later wagons are biased toward reusing the common network.
 Without gates, a planned route has a predictable arrival tick even when
-buttons toggle switches. Station stops add two ticks each. Consecutive wagons
-sharing a goal are planned for later arrival ticks, and moves or waits that
-would collide with previously planned wagons are rejected while a route grows.
+buttons toggle switches. The exit of a switch is fixed when a wagon enters it,
+even if a button toggles that switch in the same tick. The first visit to each
+numbered station adds two waiting ticks. Consecutive wagons sharing a goal are
+planned for later arrival ticks, and moves or waits that would collide with
+previously planned wagons are rejected while a route grows.
 Replay still decides whether the actual switch states permit that route. Gate
-delays remain simulator-authoritative. Before routing, cells must be reachable
+delays remain simulator-authoritative. Before a wagon reaches any gate, route
+planning rejects collisions on cells and on tunnel-exit edges. After a gate,
+the exact replay checks timing. Before routing, cells must be reachable
 from a required wagon and able to reach that wagon's oriented goal. A second,
 node-weighted Steiner bound asks
 whether a connected graph containing the candidate cell, every wagon start,
@@ -161,8 +172,12 @@ Joint search chooses a rail only when a wagon is about to enter an empty
 buildable cell. It advances every wagon through the same simulator step, so
 button presses, switch selection, gate waits, station stops, collisions, and
 arrival order share one state. Its transposition cache holds up to 20,000
-states by default; evicted states can be explored again without changing the
-result. When enough legal cells are available, a successful joint path
+states by default. A separate set tracks states on the current search path,
+so a cycle is rejected even after its cache entry is evicted. Joint search
+extends only the board data read by simulation when adding a rail; complete
+candidates are compiled and replayed before retention. Added full-budget rails
+must connect through matching ports to the wagon network, including tunnel
+links. When enough legal cells are available, a successful joint path
 emits a full-budget layout before its used-rail layout, so the whiteboard can
 retain both the original and a reduced solution. The
 public SolverOptions search_mode selects auto, routes, or joint for diagnostics.
