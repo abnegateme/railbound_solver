@@ -2006,7 +2006,7 @@ class WhiteboardWindow(QMainWindow):
                 f"{stats.search_steps:,} states explored."
             )
         elif result.status is SolverStatus.LIMIT_REACHED:
-            message = "Fast planner exhausted its routes without a verified solution."
+            message = "No verified solution within the current rail budget and search limits."
         else:
             message = "No valid solution exists within the rail budget."
         self.statusBar().showMessage(message)

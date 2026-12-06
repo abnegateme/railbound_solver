@@ -134,16 +134,19 @@ accounts for two-tick station waits and rejects early arrivals and collisions
 as each route grows, including levels with buttons and channel switches.
 Replay still decides whether button presses put switches on the required route.
 
-The former recursive connected-placement search is available only through the
-explicit `constructive_fallback` solver option. The whiteboard leaves it off,
-so an unsuccessful graph plan does not degrade into an unbounded enumeration
-of partial rail layouts.
+For levels with stations, buttons, or gates, automatic search gives route
+planning a finite state budget and then explores all wagons in one exact
+simulation state. Rails are selected when an actor first needs to enter an
+empty cell. The shared state includes device selections, station waits,
+visited platforms, and arrival order. Both phases honor pause and stop; the
+joint phase uses a bounded cache to control memory and retains a full-budget
+layout when enough legal cells are available. The former recursive
+connected-placement search remains an explicit diagnostic fallback.
 
-A wagon and its starting rail occupy separate logical layers. The rail remains
-part of the permanent graph after the wagon moves, and routes may later revisit
-that cell from another side. The planner prevents only a repeated
-`(cell, entry side)` state, which blocks infinite static loops without treating
-the wagon's initial occupancy as a permanent obstacle.
+A wagon and its starting rail occupy separate logical layers. The rail
+remains part of the permanent graph after the wagon moves, and routes may
+later revisit that cell. Route pruning also distinguishes visited stations
+and button-toggle parity, so a return after either change remains possible.
 
 The current standalone ruleset expects one goal rail. Multiple uniquely
 numbered wagons share that goal and must arrive in wagon-number order. The

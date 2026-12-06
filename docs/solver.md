@@ -94,8 +94,12 @@ without padding it to an exact rail-count layer. After a successful replay,
 rails are removed one at a time and a removal is retained only when the smaller
 placement still succeeds. The whiteboard keeps both the original and the
 reduced verified placements for selection with its solution controls.
-The default solver first evaluates the known wagon and goal terminals as a
-weighted port graph. It plans the declared arrival order first, then other
+Automatic search starts with a weighted route graph. Levels with stations,
+buttons, or gates give this phase 100,000 route states by default, then
+continue with joint search over one placement and the exact simulation state
+of every wagon.
+Levels without these elements retain the route planner as their fast path.
+The route phase plans the declared arrival order first, then other
 wagon construction orders to expose different merge points. A buildable cell
 carries a construction cost on first use and no additional construction cost
 when a later wagon reuses it. Concrete rail shapes are assigned only after one
@@ -153,6 +157,20 @@ count includes those expansions. The planner rejects a partial route as soon
 as its distinct rail cells exceed the budget. It counts the move onto a tunnel
 mouth separately from the next tick's transfer. Waiting time is excluded from
 reported search time.
+Joint search chooses a rail only when a wagon is about to enter an empty
+buildable cell. It advances every wagon through the same simulator step, so
+button presses, switch selection, gate waits, station stops, collisions, and
+arrival order share one state. Its transposition cache holds up to 20,000
+states by default; evicted states can be explored again without changing the
+result. When enough legal cells are available, a successful joint path
+emits a full-budget layout before its used-rail layout, so the whiteboard can
+retain both the original and a reduced solution. The
+public SolverOptions search_mode selects auto, routes, or joint for diagnostics.
+route_state_budget limits the automatic route phase, while joint_cache_size
+sets the joint cache capacity. SolverLimits.max_ticks bounds every replay and
+joint path. The whiteboard uses auto mode and keeps its pause and stop controls
+during both phases.
+
 The interactive session additionally uses forced buildable cells, optimistic
 port-connectivity pruning, canonical rail rotations, deterministic heuristic
 ordering, and a per-placement runtime-state cache. These optimizations can

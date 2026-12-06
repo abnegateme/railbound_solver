@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import lru_cache
 from itertools import permutations
@@ -13,11 +14,13 @@ from typing import Protocol
 from railbound.geometry import CellCoord
 from railbound.level import Level, Port
 from railbound.simulation import (
+    FailureReason,
     SimulationEvent,
     SimulationOptions,
     SimulationResult,
     SimulationState,
     SimulationStatus,
+    SwitchState,
     initial_state,
     simulate,
     step,
@@ -37,6 +40,7 @@ from railbound.solver.pruning import (
     searchable_buildable_cells,
 )
 from railbound.topology import (
+    CompiledBoard,
     PlacedRail,
     RailPieceKind,
     RailPlacement,
@@ -52,6 +56,14 @@ class SolverStatus(StrEnum):
     UNSOLVABLE = "unsolvable"
     LIMIT_REACHED = "limit_reached"
     STOPPED = "stopped"
+
+
+class SolverSearchMode(StrEnum):
+    """Select route planning, joint state search, or automatic dispatch."""
+
+    AUTO = "auto"
+    ROUTES = "routes"
+    JOINT = "joint"
 
 
 class CandidateOutcome(StrEnum):
@@ -92,9 +104,9 @@ class SolverLimits:
 class SolverOptions:
     """Search optimizations that do not alter simulator semantics.
 
-    Defaults are suited to the interactive workflow.  ``baseline()`` is
-    available for benchmarks and diagnostics.  A custom predicate is applied
-    only to complete legal placements and must reject only impossible ones.
+    Auto mode uses bounded route planning before exact joint state search on
+    levels with stations, buttons, or gates. Baseline mode remains available
+    for benchmarks. Custom predicates must reject only impossible placements.
     """
 
     connectivity_pruning: bool = True
@@ -106,6 +118,21 @@ class SolverOptions:
     constructive_fallback: bool = False
     pruning_predicates: tuple[PruningPredicate, ...] = ()
     retain_unoptimized_solution: bool = False
+    search_mode: SolverSearchMode = SolverSearchMode.AUTO
+    route_state_budget: int = 100_000
+    joint_cache_size: int = 20_000
+
+    def __post_init__(self) -> None:
+        """Validate the search mode and positive resource bounds."""
+        try:
+            mode = SolverSearchMode(self.search_mode)
+        except (TypeError, ValueError) as error:
+            raise ValueError("search_mode must be auto, routes, or joint") from error
+        object.__setattr__(self, "search_mode", mode)
+        if self.route_state_budget <= 0:
+            raise ValueError("route_state_budget must be greater than zero")
+        if self.joint_cache_size <= 0:
+            raise ValueError("joint_cache_size must be greater than zero")
 
     @classmethod
     def baseline(cls) -> SolverOptions:
@@ -300,6 +327,7 @@ _PORT_OFFSETS: dict[Port, tuple[int, int]] = {
     Port.WEST: (0, -1),
 }
 type _RailOption = tuple[RailPieceKind, Port, Port | None]
+_JOINT_BOARD_CACHE_LIMIT = 128
 
 
 @dataclass(slots=True)
@@ -420,11 +448,10 @@ def solve(
     def retain_verified(placement: RailPlacement, replay: _ReplaySummary) -> None:
         simulation = replay.simulation
         assert simulation is not None and simulation.succeeded
-        if active_options.retain_unoptimized_solution:
-            signature = _placement_key(placement)
-            if signature in seen_solutions:
-                return
-            seen_solutions.add(signature)
+        signature = _placement_key(placement)
+        if signature in seen_solutions:
+            return
+        seen_solutions.add(signature)
         solution = SolverSolution(
             placement=placement,
             simulation=simulation,
@@ -441,18 +468,26 @@ def solve(
     forced_pruner = ForcedPlacementPruner.for_level(level)
     candidates: Iterator[RailPlacement]
     if active_options.constructive_search:
+        needs_continuation = continue_planning is not None or (
+            active_options.search_mode is SolverSearchMode.AUTO and _has_stateful_devices(level)
+        )
+        continuation = (
+            PlanningContinuation(
+                resume_planning if continue_planning is not None else lambda: True,
+                on_state=record_planning_state,
+            )
+            if needs_continuation
+            else None
+        )
         candidates = _iter_planned_then_constructive_candidates(
             level,
             max_rails=active_limits.max_rails,
+            max_ticks=active_limits.max_ticks,
             options=active_options,
             counters=counters,
             progress_observer=progress_observer,
             stop_requested=stop_requested,
-            continuation=(
-                PlanningContinuation(resume_planning, on_state=record_planning_state)
-                if continue_planning is not None
-                else None
-            ),
+            continuation=continuation,
         )
     elif (
         active_options.connectivity_pruning
@@ -752,27 +787,63 @@ def _iter_constructive_candidates(
     )
 
 
+def _has_stateful_devices(level: Level) -> bool:
+    """Return whether routes depend on shared state or required waiting."""
+    return bool(level.stations or level.buttons or level.gates)
+
+
 def _iter_planned_then_constructive_candidates(
     level: Level,
     *,
     max_rails: int | None,
+    max_ticks: int,
     options: SolverOptions,
     counters: _SearchCounters,
     progress_observer: SolverProgressObserver | None,
     stop_requested: SolverStopPredicate | None = None,
     continuation: PlanningContinuation | None = None,
 ) -> Iterator[RailPlacement]:
-    """Try complete weighted route plans before the exhaustive fallback."""
-    yield from _iter_planned_candidates(
-        level,
-        max_rails=max_rails,
-        counters=counters,
-        stop_requested=stop_requested,
-        continuation=continuation,
-    )
-    if _should_stop(stop_requested):
+    """Choose route and joint searches from the level's stateful devices."""
+    stateful = _has_stateful_devices(level)
+    mode = options.search_mode
+    if mode is not SolverSearchMode.JOINT:
+        route_stop = stop_requested
+        if mode is SolverSearchMode.AUTO and stateful:
+            assert continuation is not None
+            route_start = continuation.states_visited
+
+            def route_budget_stop() -> bool:
+                return _should_stop(stop_requested) or (
+                    continuation.states_visited - route_start >= options.route_state_budget
+                )
+
+            route_stop = route_budget_stop
+
+        yield from _iter_planned_candidates(
+            level,
+            max_rails=max_rails,
+            counters=counters,
+            stop_requested=route_stop,
+            continuation=continuation,
+        )
+    if _should_stop(stop_requested) or (continuation is not None and continuation.halted):
         return
-    if not options.constructive_fallback:
+    if mode is SolverSearchMode.JOINT or (mode is SolverSearchMode.AUTO and stateful):
+        yield from _iter_joint_candidates(
+            level,
+            max_rails=max_rails,
+            max_ticks=max_ticks,
+            options=options,
+            counters=counters,
+            progress_observer=progress_observer,
+            stop_requested=stop_requested,
+            continuation=continuation,
+        )
+    if (
+        _should_stop(stop_requested)
+        or (continuation is not None and continuation.halted)
+        or not options.constructive_fallback
+    ):
         return
     yield from _iter_constructive_candidates(
         level,
@@ -782,6 +853,272 @@ def _iter_planned_then_constructive_candidates(
         progress_observer=progress_observer,
         stop_requested=stop_requested,
     )
+
+
+def _pad_joint_placement(
+    level: Level,
+    placement: RailPlacement,
+    *,
+    capacity: int,
+    valid_options: dict[CellCoord, tuple[_RailOption, ...]],
+    kind_limits: dict[RailPieceKind, int | None],
+) -> RailPlacement:
+    """Keep one full-budget layout alongside its used-rail solution."""
+    rails = list(placement.rails)
+    occupied = {rail.cell for rail in rails}
+    used_by_kind = {kind: sum(rail.piece_kind is kind for rail in rails) for kind in kind_limits}
+    for cell in sorted(valid_options, key=_cell_key):
+        if len(rails) >= capacity:
+            break
+        if cell in occupied:
+            continue
+        for piece_kind, orientation, switch_output in valid_options[cell]:
+            limit = kind_limits[piece_kind]
+            if limit is not None and used_by_kind[piece_kind] >= limit:
+                continue
+            rails.append(
+                PlacedRail(
+                    cell=cell,
+                    piece_kind=piece_kind,
+                    orientation=orientation,
+                    switch_output=switch_output,
+                )
+            )
+            used_by_kind[piece_kind] += 1
+            occupied.add(cell)
+            break
+    return RailPlacement(
+        level_id=level.id,
+        rails=tuple(sorted(rails, key=lambda rail: _cell_key(rail.cell))),
+    )
+
+
+def _state_with_placed_switch(
+    state: SimulationState,
+    board: CompiledBoard,
+    cell: CellCoord,
+) -> SimulationState:
+    """Add the new static switch without resetting existing device states."""
+    switch = next((switch for switch in board.switches if switch.cell == cell), None)
+    if switch is None:
+        raise ValueError("placed switch is missing from compiled board")
+    states = (
+        *state.switch_states,
+        SwitchState(switch_id=switch.id, selected_output=switch.initial_output),
+    )
+    return replace(
+        state,
+        switch_states=tuple(sorted(states, key=lambda value: value.switch_id)),
+    )
+
+
+def _iter_joint_candidates(
+    level: Level,
+    *,
+    max_rails: int | None,
+    max_ticks: int,
+    options: SolverOptions,
+    counters: _SearchCounters,
+    progress_observer: SolverProgressObserver | None,
+    stop_requested: SolverStopPredicate | None,
+    continuation: PlanningContinuation | None,
+) -> Iterator[RailPlacement]:
+    """Lay rails on demand while all actors share one exact simulation state."""
+    kind_limits = _kind_limits(level)
+    initial_cells = tuple(sorted(searchable_buildable_cells(level), key=_cell_key))
+    capacity = _placement_capacity(level, cells=initial_cells, kind_limits=kind_limits)
+    if max_rails is not None:
+        capacity = min(capacity, max_rails)
+    buildable = searchable_buildable_cells(level, maximum_rails=capacity)
+    capacity = min(capacity, len(buildable))
+    forced = forced_placement_cells(level) & buildable if options.forced_placements else frozenset()
+    fixed_ports = _fixed_ports(level)
+    all_options = _rail_options(kind_limits)
+    valid_options = {
+        cell: tuple(
+            option
+            for option in all_options
+            if _rail_option_fits_level(
+                cell,
+                option,
+                rail_capable_cells=level.rail_capable_cells,
+                fixed_ports=fixed_ports,
+            )
+        )
+        for cell in buildable
+    }
+    actors = {actor.id: actor for actor in level.actors}
+    requirements = {
+        requirement.actor_id: requirement for requirement in level.win_condition.required_arrivals
+    }
+    station_targets = {
+        station.id: CellCoord(
+            row=station.cell.row + _PORT_OFFSETS[station.direction][0],
+            col=station.cell.col + _PORT_OFFSETS[station.direction][1],
+        )
+        for station in level.stations
+    }
+    initial_placement = RailPlacement(level_id=level.id)
+    initial_board = compile_board(level, initial_placement)
+    stack: list[Iterator[tuple[RailPlacement, SimulationState]]] = [
+        iter(((initial_placement, initial_state(level, initial_board)),))
+    ]
+    seen: OrderedDict[tuple[object, ...], int] = OrderedDict()
+    board_cache: OrderedDict[tuple[tuple[int, int, str, str, str], ...], CompiledBoard] = (
+        OrderedDict()
+    )
+
+    def board_for(placement: RailPlacement) -> CompiledBoard:
+        signature = _placement_key(placement)
+        board = board_cache.get(signature)
+        if board is not None:
+            board_cache.move_to_end(signature)
+            return board
+        board = compile_board(level, placement)
+        board_cache[signature] = board
+        if len(board_cache) > _JOINT_BOARD_CACHE_LIMIT:
+            board_cache.popitem(last=False)
+        return board
+
+    def extensions(
+        placement: RailPlacement,
+        state: SimulationState,
+        target: CellCoord,
+        entry: Port,
+        actor_id: str,
+    ) -> Iterator[tuple[RailPlacement, SimulationState]]:
+        if target not in buildable or len(placement.rails) >= capacity:
+            return
+        occupied = {rail.cell for rail in placement.rails}
+        if target in occupied:
+            return
+        actor = actors[actor_id]
+        pending_stations = tuple(
+            station_targets[station.id]
+            for station in level.stations
+            if station.number == actor.number and station.id not in state.visited_station_ids
+        )
+        requirement = requirements.get(actor_id)
+        targets = pending_stations or (
+            (requirement.target_cell,) if requirement is not None else ()
+        )
+        used_by_kind = {
+            kind: sum(rail.piece_kind is kind for rail in placement.rails) for kind in kind_limits
+        }
+
+        def option_rank(option: _RailOption) -> tuple[int, int, int]:
+            exits = (
+                port
+                for port in _PORT_OFFSETS
+                if _rail_option_supports_transition(option, entry, port)
+            )
+            distances = (
+                _manhattan(
+                    CellCoord(
+                        row=target.row + _PORT_OFFSETS[exit_port][0],
+                        col=target.col + _PORT_OFFSETS[exit_port][1],
+                    ),
+                    waypoint,
+                )
+                for exit_port in exits
+                for waypoint in targets
+            )
+            return (
+                min(distances, default=0),
+                len(_rail_option_ports(option)),
+                _PIECE_KINDS.index(option[0]),
+            )
+
+        choices = tuple(
+            option for option in valid_options[target] if entry in _rail_option_ports(option)
+        )
+        if options.heuristic_ordering:
+            choices = tuple(sorted(choices, key=option_rank))
+        for piece_kind, orientation, switch_output in choices:
+            limit = kind_limits[piece_kind]
+            if limit is not None and used_by_kind[piece_kind] >= limit:
+                continue
+            if len(placement.rails) + 1 + len(forced - occupied - {target}) > capacity:
+                continue
+            rail = PlacedRail(
+                cell=target,
+                piece_kind=piece_kind,
+                orientation=orientation,
+                switch_output=switch_output,
+            )
+            next_rails = tuple(
+                sorted((*placement.rails, rail), key=lambda item: _cell_key(item.cell))
+            )
+            next_placement = RailPlacement(level_id=level.id, rails=next_rails)
+            next_state = (
+                _state_with_placed_switch(state, board_for(next_placement), target)
+                if piece_kind is RailPieceKind.SWITCH
+                else state
+            )
+            counters.partial_states_visited += 1
+            yield next_placement, next_state
+
+    while stack:
+        if _should_stop(stop_requested):
+            return
+        try:
+            placement, state = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if continuation is not None:
+            if not continuation.before_state():
+                return
+        else:
+            counters.planning_states_visited += 1
+        signature = (_placement_key(placement), _runtime_state_key(state))
+        if options.transposition_cache:
+            previous_tick = seen.get(signature)
+            if previous_tick is not None and previous_tick <= state.tick:
+                seen.move_to_end(signature)
+                counters.transposition_hits += 1
+                continue
+            seen[signature] = state.tick
+            seen.move_to_end(signature)
+            if len(seen) > options.joint_cache_size:
+                seen.popitem(last=False)
+        if counters.planning_states_visited % 256 == 1:
+            _notify_progress(progress_observer, placement, CandidateOutcome.EXPLORING, counters)
+        if state.status is SimulationStatus.SUCCESS:
+            padded = _pad_joint_placement(
+                level,
+                placement,
+                capacity=capacity,
+                valid_options=valid_options,
+                kind_limits=kind_limits,
+            )
+            if padded != placement:
+                yield padded
+            yield placement
+            continue
+        if state.status is not SimulationStatus.RUNNING or state.tick >= max_ticks:
+            continue
+        result = step(state, board_for(placement))
+        if result.state.status is not SimulationStatus.FAILURE:
+            stack.append(iter(((placement, result.state),)))
+            continue
+        failure = result.state.failure
+        if (
+            failure is None
+            or failure.reason is not FailureReason.DEAD_END
+            or failure.target_cell is None
+            or failure.exit_port is None
+        ):
+            continue
+        stack.append(
+            extensions(
+                placement,
+                state,
+                failure.target_cell,
+                _opposite_port(failure.exit_port),
+                failure.actor_ids[0],
+            )
+        )
 
 
 def _iter_planned_candidates(
@@ -1489,6 +1826,7 @@ __all__ = [
     "SolverProgress",
     "SolverProgressObserver",
     "SolverResult",
+    "SolverSearchMode",
     "SolverSolution",
     "SolverSolutionObserver",
     "SolverStatistics",

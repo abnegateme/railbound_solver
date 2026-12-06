@@ -111,10 +111,14 @@ class PlanningContinuation:
     on_state: Callable[[int], None] | None = None
     batch_size: int = PLANNING_STATES_PER_BATCH
     states_visited: int = 0
+    halted: bool = False
 
     def before_state(self) -> bool:
+        if self.halted:
+            return False
         if self.states_visited and self.states_visited % self.batch_size == 0:
             if not self.wait_for_more():
+                self.halted = True
                 return False
         self.states_visited += 1
         if self.on_state is not None:
